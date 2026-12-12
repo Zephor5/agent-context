@@ -1,6 +1,6 @@
 {
   "name": "@zephor/dsh-agent-context",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "license": "MIT",
   "description": "agent-context for DeepSeek Harness: registers the agent-context MCP server (stdio) so a DSH session shares one personal wiki vault and blackboard with every other agent tool on the machine.",
   "type": "module",
@@ -47,7 +47,7 @@
     "@deepseek-ai/schemastery": "~3.18.5"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.1.0"
+    "@deepseek-ai/cordis": "~4.1.0 || ~4.2.0"
   },
   "engines": {
     "node": ">=24",

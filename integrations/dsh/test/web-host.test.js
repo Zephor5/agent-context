@@ -6,6 +6,34 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { apply, attachVault } from '../lib/web-host.js';
 
+test('Cordis 4.2 shares vaults between plugin contexts only within the same host', async () => {
+  function context(root) {
+    return {
+      [Symbol.for('cordis.root')]: root,
+      get root() {
+        throw new Error('cannot get property "root" without inject');
+      },
+    };
+  }
+  function listing(root) {
+    const routes = new Map();
+    const ctx = context(root);
+    ctx.effect = (fn) => fn();
+    ctx.connection = { fetch: { register: (route) => routes.set(route.path, route) } };
+    apply(ctx);
+    return async () => (await routes.get('/api/agent-context/vaults').fetch()).json();
+  }
+
+  const root = {};
+  const list = listing(root);
+  const other = listing({});
+  const dispose = attachVault(context(root), { serverName: 'one', vaultRoot: '/unused' });
+  assert.deepEqual(await list(), ['one']);
+  assert.deepEqual(await other(), []);
+  dispose();
+  assert.deepEqual(await list(), []);
+});
+
 const binary = fileURLToPath(
   new URL(
     `../native/${process.platform}-${process.arch}/agent-context${process.platform === 'win32' ? '.exe' : ''}`,

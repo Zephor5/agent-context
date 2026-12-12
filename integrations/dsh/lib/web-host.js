@@ -5,7 +5,9 @@ import { fileURLToPath } from 'node:url';
 
 const hosts = new WeakMap();
 function vaults(ctx) {
-  const root = ctx.root ?? ctx;
+  // Cordis 4.2 exposes Context.root as a global symbol. Reading the old
+  // string key first throws on plugin contexts before a fallback can run.
+  const root = ctx[Symbol.for('cordis.root')] ?? ctx.root ?? ctx;
   if (!hosts.has(root)) hosts.set(root, new Map());
   return hosts.get(root);
 }
