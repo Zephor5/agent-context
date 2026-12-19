@@ -30,3 +30,6 @@ toml_edit = { version = "0.25", features = ["serde"] }
 ureq = { version = "3", default-features = false }
 serde_yaml_ng = "0.10"
 semver = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

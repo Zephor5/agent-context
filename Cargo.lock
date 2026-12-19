@@ -23,6 +23,7 @@ dependencies = [
  "toml_edit",
  "tower",
  "ureq",
+ "windows-sys",
 ]
 
 [[package]]

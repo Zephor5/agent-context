@@ -1,6 +1,11 @@
 name: Release CLI and DSH plugin
 on:
   workflow_dispatch:
+    inputs:
+      retry_from:
+        description: 'Retry an unpublished release on main from the full commit SHA before the version bump. Leave empty for packaging only.'
+        required: false
+        type: string
   pull_request:
   push:
     branches: [main]
@@ -26,12 +31,17 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Detect version increases across the push
+      - name: Detect version increases across the push or explicit retry
         id: version
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.retry_from != '')
         env:
-          BEFORE: ${{ github.event.before }}
-        run: python3 .github/scripts/versions.py "$BEFORE" >> "$GITHUB_OUTPUT"
+          BEFORE: ${{ github.event_name == 'workflow_dispatch' && inputs.retry_from || github.event.before }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]]
+            git merge-base --is-ancestor "$BEFORE" HEAD
+          fi
+          python3 .github/scripts/versions.py "$BEFORE" >> "$GITHUB_OUTPUT"
 
   test-plugin:
     if: github.event_name == 'pull_request'
@@ -69,10 +79,13 @@ jobs:
           node-version: 24
       - if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y musl-tools
+      - name: Install Rust target
+        run: rustup target add ${{ matrix.target }}
+      - name: Test shared service
+        timeout-minutes: 10
+        run: cargo test --locked --test service --target ${{ matrix.target }}
       - name: Build CLI
         run: |
-          rustup target add ${{ matrix.target }}
-          cargo test --locked --test service --target ${{ matrix.target }}
           cargo build --locked --release --target ${{ matrix.target }}
           dest=integrations/dsh/native/${{ matrix.platform }}
           mkdir -p "$dest"
@@ -147,7 +160,8 @@ jobs:
   publish:
     needs: [versions, package]
     if: >-
-      ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.retry_from != '')) &&
           needs.versions.outputs.plugin == 'true' && needs.package.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:

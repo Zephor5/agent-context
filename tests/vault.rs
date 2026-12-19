@@ -141,7 +141,17 @@ fn read_is_confined_to_wiki_and_raw() {
     // a symlink pointing outside the vault is rejected
     let outside = tmp.path().join("secret.md");
     std::fs::write(&outside, "secret").unwrap();
-    std::os::unix::fs::symlink(&outside, v.root().join("wiki/link.md")).unwrap();
+    let link = v.root().join("wiki/link.md");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, link).unwrap();
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_file(&outside, link) {
+        // Creating symlinks can require Developer Mode or a privileged token.
+        if e.raw_os_error() == Some(1314) {
+            return;
+        }
+        panic!("creating the test symlink failed: {e}");
+    }
     assert!(v.read("wiki/link.md").is_err());
 }
 

@@ -458,6 +458,34 @@ fn admin(cfg: &Config, path: &str, body: Value) -> Result<Value> {
     )
 }
 
+/// A CLI launched with piped stdio can itself own inheritable pipe handles.
+/// Redirecting the daemon's three standard streams does not prevent Windows
+/// passing those extra handles to it. The caller then never receives EOF.
+#[cfg(windows)]
+fn detach_parent_pipes() -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
+        Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
+    };
+    for handle in [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: These are borrowed process handles. Only clear the
+        // inheritance bit on pipes, leaving the CLI's own I/O open.
+        unsafe {
+            if GetFileType(handle) == FILE_TYPE_PIPE
+                && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) == 0
+            {
+                return Err(io::Error::last_os_error()).context("detach CLI pipe from daemon");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn launch(cfg: &Config) -> Result<()> {
     if busy()? {
         // A login agent can start independently of the CLI startup lock.
@@ -507,6 +535,7 @@ fn launch(cfg: &Config) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        detach_parent_pipes()?;
         command.creation_flags(0x08000000 | 0x00000200);
     }
     let mut child = command.spawn().context("start staged service")?;

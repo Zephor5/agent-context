@@ -57,7 +57,9 @@ CLI `0.1.0` 的五个平台产物已随插件 `0.2.1` 首发。该版本直接�
 
 跨仓通知使用本仓库的 Actions secret `DSH_INDEX_DISPATCH_TOKEN`。令牌限定目标仓库 `Zephor5/dsh-plugins`，授予 Actions 的读写权限，到期前需轮换。也可以在聚合仓库手动刷新索引。
 
-本地打通正式打包流程可在本目录依次执行 `npm run fetch:native`、`npm test` 和 `npm pack`。手动运行 GitHub 工作流也会产生可下载的 `dsh-agent-context-npm` 归档。两种方式都复用指定 CLI 版本。
+本地打通正式打包流程可在本目录依次执行 `npm run fetch:native`、`npm test` 和 `npm pack`。手动运行 GitHub 工作流并留空 `retry_from` 时只打包，产生可下载的 `dsh-agent-context-npm` 归档。两种方式都复用指定 CLI 版本。
+
+若版本已经提交，构建失败且正式包尚未发布，可在修复后从 `main` 手动运行同一工作流。将 `retry_from` 填为本次升版前的完整提交 SHA。工作流会校验祖先关系，按版本差异重新测试、构建并发布。已经发布的版本不能用其他文件覆盖。
 
 本平台开发时，在仓库根目录执行 `cargo build --locked --release`，将 `target/release/agent-context`（Windows 为 `agent-context.exe`）放到本插件的 `native/<platform>-<arch>/`。进入插件目录运行 `npm test`，运行 `npm run build:web` 后可用 `npm pack --ignore-scripts` 生成仅用于本机试装的单平台包。
 
