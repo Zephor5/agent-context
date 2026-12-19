@@ -1,4 +1,5 @@
-# Existing profile overrides can keep id: mcp-agent-context.
+# With the bundle enabled, override mcp-agent-context by id in the profile.
+# A second insert would register the same MCP server name twice.
 - insert:
     - id: mcp-agent-context
       name: '@zephor/dsh-agent-context'

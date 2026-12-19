@@ -1,100 +1,78 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
-import { once } from 'node:events';
+import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { createInterface } from 'node:readline';
-import { fileURLToPath } from 'node:url';
-import { after, test } from 'node:test';
+import { join } from 'node:path';
+import { bundled, exe, native } from '../scripts/test-runtime.mjs';
+import { test } from 'node:test';
 import { mountAgentContext } from '../lib/mount.js';
-import { selectVault } from '../lib/vault.js';
 
-const root = mkdtempSync(join(tmpdir(), 'dsh-oneclick-'));
-after(() => rmSync(root, { recursive: true, force: true }));
-const options = () => {
-  const home = mkdtempSync(join(root, 'home-'));
-  const env = { AGENT_CONTEXT_ROOT: '', HOME: home, USERPROFILE: home, PATH: join(home, 'no-tools'), XDG_DATA_HOME: join(home, 'data'), XDG_CONFIG_HOME: join(home, 'config') };
+function fixture(t) {
+  const home = mkdtempSync(join(tmpdir(), 'dsh-oneclick-'));
+  const env = { HOME: home, USERPROFILE: home, PATH: join(home,'no-tools'), XDG_DATA_HOME: join(home,'data'),
+    AGENT_CONTEXT_HOME: join(home,'config','agent-context'), XDG_CONFIG_HOME: join(home,'config') };
   if (process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
-  return { homedir: home, env };
-};
-const vault = dir => {
-  for (const sub of ['wiki', 'raw']) mkdirSync(join(dir, sub), { recursive: true });
-  return dir;
-};
-
-test('prefers configured, environment, remembered and conventional vaults in order', () => {
-  const opts = options();
-  const saved = vault(join(opts.homedir, 'saved'));
-  const conventional = vault(join(opts.homedir, 'agent-context'));
-  assert.equal(selectVault('', '', opts).root, conventional);
-  const config = join(opts.env.XDG_CONFIG_HOME, 'agent-context', 'web.json');
-  mkdirSync(dirname(config), { recursive: true });
-  writeFileSync(config, JSON.stringify({ root: saved }));
-  assert.equal(selectVault('', '', opts).root, saved);
-  opts.env.AGENT_CONTEXT_ROOT = conventional;
-  assert.equal(selectVault('', '', opts).root, conventional);
-  assert.equal(selectVault(saved, '', opts).root, saved);
-  assert.throws(() => selectVault(join(saved, 'absent'), '', opts), /does not exist/);
-  delete opts.env.AGENT_CONTEXT_ROOT;
-  writeFileSync(config, JSON.stringify({ root: join(saved, 'absent') }));
-  assert.throws(() => selectVault('', '', opts), /does not exist/);
+  const cli = (...args) => execFileSync(bundled, args,{env,encoding:'utf8',stdio:'pipe'});
+  t.after(() => {
+    if (existsSync(join(env.AGENT_CONTEXT_HOME,'config.json'))) cli('stop');
+    rmSync(home,{recursive:true,force:true});
+  });
+  const servers=[];
+  const ctx={effect:fn=>fn(), mcpManager:{register(name,config){servers.push(config);return ()=>{};}}};
+  const start=(config={})=>mountAgentContext(ctx,{serverName:'agent-context',...config},{env,homedir:home,port:0});
+  return {home,env,cli,servers,start};
+}
+test('clean host, concurrent bootstrap, reattach, and real MCP handshake use one runtime',native,async t=>{
+  const {home,env,cli,servers,start}=fixture(t);
+  const launch=async()=>JSON.parse((await promisify(execFile)(bundled,['start','--init-if-missing','--port','0','--json'],{env})).stdout);
+  const [a,b]=await Promise.all([launch(),launch()]);
+  assert.equal(a.pid,b.pid);
+  assert.equal(a.url,b.url);
+  const first=start();
+  assert.equal(first.source,'bundled');
+  assert.ok(existsSync(join(first.vaultRoot,'AGENTS.md')));
+  writeFileSync(join(first.vaultRoot,'wiki','existing.md'),'keep');
+  assert.equal(start().vaultRoot,first.vaultRoot);
+  assert.ok(existsSync(join(first.vaultRoot,'wiki','existing.md')));
+  assert.equal(JSON.parse(cli('status','--json')).pid,a.pid);
+  assert.ok(a.runtime.includes('dsh-oneclick-'));
+  assert.notEqual(a.runtime, bundled);
+  const config=servers[0];
+  const call=async(method,params,id)=>{
+    const response=await fetch(config.url,{method:'POST',headers:{...config.headers,'content-type':'application/json',accept:'application/json, text/event-stream'},
+      body:JSON.stringify({jsonrpc:'2.0',id,method,params})});
+    assert.ok(response.ok, String(response.status));
+    return id ? (await response.json()).result : undefined;
+  };
+  assert.ok(await call('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'smoke',version:'1'}},1));
+  await call('notifications/initialized',{});
+  assert.equal((await call('tools/list',{},2)).tools.length,8);
+  assert.equal((await fetch(first.url+'/api/catalog',{headers:config.headers})).status,401);
 });
-
-test('leaves unrelated data untouched after failed initialization', () => {
-  const opts = options();
-  const dest = join(opts.env.XDG_DATA_HOME, 'agent-context', 'vault');
-  assert.throws(() => selectVault('', join(root, 'absent-cli'), opts));
-  assert.equal(existsSync(dest), false);
-  mkdirSync(dest, { recursive: true });
-  writeFileSync(join(dest, 'mine'), 'existing');
-  assert.throws(() => selectVault('', '', opts), /not an agent-context vault/);
-  assert.equal(existsSync(join(dest, 'mine')), true);
+test('stale remembered vault and invalid existing data never trigger replacement',native,t=>{
+  const {home,env,start}=fixture(t);
+  const dest=join(env.XDG_DATA_HOME,'agent-context','vault');
+  mkdirSync(dest,{recursive:true});
+  writeFileSync(join(dest,'mine'),'existing');
+  assert.throws(()=>start(),/not an agent-context vault/);
+  assert.ok(existsSync(join(dest,'mine')));
+  mkdirSync(env.AGENT_CONTEXT_HOME,{recursive:true});
+  writeFileSync(join(env.AGENT_CONTEXT_HOME,'web.json'),JSON.stringify({root:join(home,'gone')}));
+  assert.throws(()=>start(),/saved web.json/);
 });
-
-const exe = process.platform === 'win32' ? 'agent-context.exe' : 'agent-context';
-const bundled = fileURLToPath(new URL(`../native/${process.platform}-${process.arch}/${exe}`, import.meta.url));
-
-test('a clean host with no CLI or Git registers a working MCP server and reuses its vault', {
-  timeout: 30000, skip: !existsSync(bundled) && !process.env.REQUIRE_NATIVE,
-}, async () => {
-  const opts = options();
-  let server;
-  const ctx = { effect: fn => fn(), mcpManager: { register(name, config) { server = config; return () => {}; } } };
-  const config = { serverName: 'agent-context', binaryPath: '', vaultRoot: '' };
-  const first = mountAgentContext(ctx, config, opts);
-  assert.equal(first.source, 'bundled');
-  assert.equal(server.command, bundled);
-  assert.ok(existsSync(join(first.vaultRoot, 'AGENTS.md')));
-  writeFileSync(join(first.vaultRoot, 'wiki', 'existing.md'), 'Keep me');
-  assert.equal(mountAgentContext(ctx, config, opts).vaultRoot, first.vaultRoot);
-  assert.ok(existsSync(join(first.vaultRoot, 'wiki', 'existing.md')));
-
-  const child = spawn(server.command, server.args, { env: { ...opts.env, ...server.env }, stdio: ['pipe', 'pipe', 'inherit'] });
-  const closed = once(child, 'close');
-  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  const send = msg => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
-  try {
-    send({ id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'smoke', version: '1' } } });
-    assert.ok(JSON.parse((await lines.next()).value).result);
-    send({ method: 'notifications/initialized' });
-    send({ id: 2, method: 'tools/list', params: {} });
-    const names = JSON.parse((await lines.next()).value).result.tools.map(t => t.name);
-    assert.ok(names.includes('wiki_search') && names.includes('board_put'));
-  } finally {
-    child.stdin.end();
-    child.kill();
-    await closed;
-  }
-});
-
-test('concurrent first launches share one complete vault', { skip: !existsSync(bundled) && !process.env.REQUIRE_NATIVE }, async () => {
-  const opts = options();
-  const moduleUrl = new URL('../lib/vault.js', import.meta.url).href;
-  const child = `import {selectVault} from ${JSON.stringify(moduleUrl)}; console.log(selectVault('',process.argv[1]).root)`;
-  const resolve = () => promisify(execFile)(process.execPath, ['--input-type=module', '-e', child, bundled], { env: opts.env });
-  const [a, b] = await Promise.all([resolve(), resolve()]);
-  assert.equal(a.stdout.trim(), b.stdout.trim());
-  assert.ok(existsSync(join(a.stdout.trim(), 'wiki', 'index.md')));
+test('old CLI on PATH is probed, explicit roots and the active service take priority',native,t=>{
+  const {home,env,cli,start}=fixture(t);
+  mkdirSync(env.PATH);
+  const legacy=join(env.PATH,exe);
+  writeFileSync(legacy,'#!/bin/sh\nexit 2\n');
+  chmodSync(legacy,0o755);
+  const original=join(home,'original');
+  for(const dir of ['raw','wiki']) mkdirSync(join(original,dir),{recursive:true});
+  const prior=JSON.parse(cli('start','--port','0','--root',original,'--json'));
+  const registration=start();
+  assert.equal(registration.source,'bundled');
+  assert.equal(registration.vaultRoot,prior.root);
+  assert.equal(registration.url,prior.url);
+  assert.equal(existsSync(join(env.XDG_DATA_HOME,'agent-context','vault')),false);
 });

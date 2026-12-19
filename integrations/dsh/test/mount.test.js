@@ -13,7 +13,20 @@ import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 
 import { ConfigError } from '../lib/resolve.js';
-import { mountAgentContext, SERVE_ARGS } from '../lib/mount.js';
+import { mountAgentContext as mount } from '../lib/mount.js';
+
+const url = 'http://127.0.0.1:17420';
+const mcp = 'a'.repeat(64), web = 'b'.repeat(64);
+function mountAgentContext(ctx, config, options) {
+  return mount(ctx, config, {
+    ...options,
+    invoke(_, args) {
+      if (args[0] === 'capabilities') return { name: 'agent-context', api: 1, streamableHttp: true };
+      assert.deepEqual(args, ['start', '--json', '--credentials', '--root', config.vaultRoot, '--add-vault']);
+      return { running: true, api: 1, url, connection: { root: config.vaultRoot, mcp, web } };
+    },
+  });
+}
 
 const workspace = mkdtempSync(join(tmpdir(), 'dsh-agent-context-mount-'));
 after(() => rmSync(workspace, { recursive: true, force: true }));
@@ -72,7 +85,7 @@ function searchNothing() {
 }
 
 describe('mountAgentContext', () => {
-  it('registers one stdio server with exactly the documented payload', () => {
+  it('registers one HTTP server with exactly the documented payload', () => {
     const vault = vaultDir('vault');
     const command = binary('bin');
     const { ctx, state } = createCtx();
@@ -87,32 +100,27 @@ describe('mountAgentContext', () => {
     const [{ serverName, options }] = state.registrations;
     assert.equal(serverName, 'agent-context');
     assert.deepEqual(options, {
-      transport: 'stdio',
-      command,
-      args: ['serve'],
-      env: { AGENT_CONTEXT_ROOT: vault },
+      transport: 'streamable-http', url: url + '/mcp',
+      headers: { Authorization: 'Bearer ' + mcp },
     });
-    // Only the vault variable is injected; nothing else leaks into the child.
-    assert.deepEqual(Object.keys(options.env), ['AGENT_CONTEXT_ROOT']);
+    assert.ok(!JSON.stringify(options).includes(web));
+    assert.ok(!JSON.stringify(outcome).includes(mcp));
+    assert.ok(!JSON.stringify(state.info).includes(mcp));
     assert.deepEqual(outcome, {
       registered: true,
       serverName: 'agent-context',
       command,
       vaultRoot: vault,
-      source: 'config',
+      source: 'config', url, webToken: web,
     });
   });
 
-  it('hands a copy of the argument vector to the host', () => {
+  it('does not silently override an explicitly pinned legacy program', () => {
     const { ctx, state } = createCtx();
-    mountAgentContext(
-      ctx,
-      { serverName: 'agent-context', vaultRoot: vaultDir('vault-args'), binaryPath: binary('bin-args') },
-      searchNothing(),
-    );
-    const { args } = state.registrations[0].options;
-    args.push('mutated');
-    assert.deepEqual(SERVE_ARGS, ['serve']);
+    assert.throws(() => mount(ctx, {
+      serverName: 'agent-context', vaultRoot: vaultDir('old'), binaryPath: binary('old'),
+    }, { ...searchNothing(), invoke() { throw new Error('legacy cli'); } }), /binaryPath lacks/);
+    assert.deepEqual(state.registrations, []);
   });
 
   it('unregisters the server when the plugin fiber is disposed', () => {
@@ -152,7 +160,7 @@ describe('mountAgentContext', () => {
       { env: { PATH: join(command, '..') }, homedir: tempDir('home') },
     );
     assert.equal(outcome.source, 'path');
-    assert.equal(state.registrations[0].options.command, command);
+    assert.equal(outcome.command, command);
   });
 });
 
@@ -161,6 +169,7 @@ describe('mountAgentContext activation', () => {
     const { ctx, state } = createCtx();
     assert.throws(() => mountAgentContext(ctx, { serverName: 'agent-context' }, searchNothing()), /no executable/);
     assert.deepEqual(state.registrations, []);
+    assert.deepEqual(state.effects, []);
   });
 
   it('writes nothing into the vault and creates no directories', () => {

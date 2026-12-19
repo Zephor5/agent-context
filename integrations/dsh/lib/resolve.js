@@ -149,6 +149,12 @@ export function resolveBinary(binaryPath, options = {}) {
       if (isExecutableFile(candidate, platform)) return { path: candidate, source: 'cargo' };
     }
   }
+  return bundledBinary(options);
+}
+
+export function bundledBinary(options = {}) {
+  const platform = options.platform ?? process.platform;
+  const names = executableNames(platform);
   const nativeRoot = options.nativeRoot ?? fileURLToPath(new URL('../native/', import.meta.url));
   const bundled = join(nativeRoot, platform + '-' + (options.arch ?? process.arch), names[0]);
   if (isExecutableFile(bundled, platform)) return { path: bundled, source: 'bundled' };

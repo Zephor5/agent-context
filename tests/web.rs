@@ -272,3 +272,73 @@ async fn symlink_pages_and_board_cannot_escape() {
         "outside"
     );
 }
+
+#[tokio::test]
+async fn catalog_only_transfers_changed_collections_and_invalidates_on_compile() {
+    let (_tmp, v) = new_vault("catalog-delta");
+    let url = |v: &Value| {
+        let r = &v["revisions"];
+        format!(
+            "/api/catalog?if_board={}&if_wiki={}&if_raw={}",
+            r["board"].as_str().unwrap(),
+            r["wiki"].as_str().unwrap(),
+            r["raw"].as_str().unwrap()
+        )
+    };
+    let (_, first) = request(app(&v), "GET", "/api/catalog", Value::Null).await;
+    let (status, same) = request(app(&v), "GET", &url(&first), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    for key in ["board", "wiki", "raw"] {
+        assert!(same.get(key).is_none())
+    }
+    let old = Board::new(&v).put("job", "same", None).unwrap();
+    let (_, delta) = request(app(&v), "GET", &url(&first), Value::Null).await;
+    assert!(delta.get("wiki").is_none() && delta.get("raw").is_none());
+    assert_eq!(delta["board"][0]["revision"], old.revision);
+    write(&v, "wiki/test.md", "# new page");
+    let (_, pages) = request(app(&v), "GET", &url(&delta), Value::Null).await;
+    assert!(pages.get("board").is_none() && pages.get("raw").is_none());
+    assert_eq!(pages["wiki"].as_array().unwrap().len(), 2);
+    write(&v, "raw/captured.md", "# recorded");
+    let (_, raw) = request(app(&v), "GET", &url(&pages), Value::Null).await;
+    assert_eq!(raw["raw"][0]["compiled"], false);
+    write(&v, ".agent-context/compiled.txt", "raw/captured.md\n");
+    let (_, compiled) = request(app(&v), "GET", &url(&raw), Value::Null).await;
+    assert!(compiled.get("board").is_none() && compiled.get("wiki").is_none());
+    assert_eq!(compiled["raw"][0]["compiled"], true);
+    std::fs::remove_file(v.root().join("wiki/test.md")).unwrap();
+    let (_, removed) = request(app(&v), "GET", &url(&compiled), Value::Null).await;
+    assert_eq!(removed["wiki"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn web_guard_checks_content_including_same_version_recreation() {
+    let (_tmp, v) = new_vault("web-board-reuse");
+    let board = Board::new(&v);
+    let old = board.put("task", "v", None).unwrap();
+    board.delete_checked("task", Some(1)).unwrap();
+    let fresh = board.put("task", "v", None).unwrap();
+    for method in ["POST", "DELETE"] {
+        for body in [
+            json!({"key":"task","value":"oops"}),
+            json!({"key":"task","value":"oops","expect_version":1,"expect_revision":old.revision}),
+        ] {
+            assert_eq!(
+                request(app(&v), method, "/api/board", body).await.0,
+                StatusCode::CONFLICT
+            );
+        }
+    }
+    assert_eq!(board.read("task").unwrap().value, "v");
+    assert_eq!(
+        request(
+            app(&v),
+            "DELETE",
+            "/api/board",
+            json!({"key":"task","expect_revision":fresh.revision})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+}

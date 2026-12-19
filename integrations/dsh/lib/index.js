@@ -1,7 +1,7 @@
 /**
  * agent-context for DeepSeek Harness.
  *
- * Registers the `agent-context` MCP server (stdio, `agent-context serve`) on
+ * Registers the `agent-context` MCP server (Streamable HTTP) on
  * the host's `mcpManager`, so a DSH session reads and writes the same personal
  * wiki vault and blackboard as every other agent tool on the machine.
  *
@@ -35,13 +35,13 @@ export const Config = z.object({
     .string()
     .default('')
     .description(
-      'Absolute path of the vault, passed to the server as AGENT_CONTEXT_ROOT. It must already exist and contain raw/ and wiki/ (create it with `agent-context init <dir>`). "~" is not expanded. Empty: reuse an existing vault or initialize the managed user vault.',
+      'Absolute path of a vault registered with the shared service. It must already exist and contain raw/ and wiki/ (create it with `agent-context init <dir>`). "~" is not expanded. Empty: reuse an existing vault or initialize the managed user vault.',
     ),
   binaryPath: z
     .string()
     .default('')
     .description(
-      'Absolute path of the agent-context executable. Empty: absolute PATH entries are searched, then Cargo’s bin directory and the bundled executable. When set, the path is used as given and must be an executable file — there is no fallback.',
+      'Absolute path of a shared-service capable agent-context executable. Empty: absolute PATH entries are searched, then Cargo’s bin directory and the bundled executable. When set, the path is used as given and must be an executable file — there is no fallback.',
     ),
 });
 

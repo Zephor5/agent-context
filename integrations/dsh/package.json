@@ -1,8 +1,8 @@
 {
   "name": "@zephor/dsh-agent-context",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "license": "MIT",
-  "description": "agent-context for DeepSeek Harness: registers the agent-context MCP server (stdio) so a DSH session shares one personal wiki vault and blackboard with every other agent tool on the machine.",
+  "description": "agent-context for DeepSeek Harness: connects to the shared local agent-context service so a DSH session shares one personal wiki vault and blackboard with every other agent tool on the machine.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -65,6 +65,6 @@
     "access": "public"
   },
   "agentContext": {
-    "cliVersion": "0.1.0"
+    "cliVersion": "0.2.0"
   }
 }

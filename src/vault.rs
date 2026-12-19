@@ -23,11 +23,9 @@ use std::path::{Component, Path, PathBuf};
 
 pub const RAW_TYPES: &[&str] = &["decision", "finding", "howto", "pitfall", "reference"];
 
-const STATE_DIR: &str = ".agent-context";
-const COMPILED_FILE: &str = ".agent-context/compiled.txt";
-const PENDING_FILE: &str = ".agent-context/pending.json";
-const TMP_DIR: &str = ".agent-context/tmp";
-const COMPILE_TRAILER: &str = "Agent-Context: compile";
+pub(crate) const COMPILED_FILE: &str = ".agent-context/compiled.txt";
+pub(crate) const PENDING_FILE: &str = ".agent-context/pending.json";
+pub(crate) const TMP_DIR: &str = ".agent-context/tmp";
 
 #[derive(Debug, Clone)]
 pub struct Vault {
@@ -165,7 +163,10 @@ impl Vault {
         fs::create_dir_all(&dest_dir)?;
 
         for _ in 0..8 {
-            let suffix = format!("{:04x}", fastrand::u16(..));
+            // Simultaneously launched clients can have the same time/thread
+            // seed. Keep the legacy four-hex suffix, drawing each retry
+            // independently of the process-local PRNG sequence.
+            let suffix = random_id::<2>()?;
             let id = format!("{}-{suffix}", now.format("%Y%m%d-%H%M%S"));
             let name = format!("{}-{}-{suffix}.md", now.format("%Y-%m-%d"), slugify(&title));
             let dest = dest_dir.join(&name);
@@ -279,19 +280,6 @@ impl Vault {
             .collect())
     }
 
-    /// List pending raw records and remember this batch, so that a later
-    /// `commit(compile = true)` marks exactly these records as compiled —
-    /// records captured in the meantime stay pending.
-    pub fn pending(&self) -> Result<Vec<RawRecord>> {
-        let paths = self.pending_paths()?;
-        fs::create_dir_all(self.root.join(STATE_DIR))?;
-        fs::write(
-            self.root.join(PENDING_FILE),
-            serde_json::to_string_pretty(&paths)?,
-        )?;
-        paths.iter().map(|p| self.raw_record(p)).collect()
-    }
-
     pub fn raw_record(&self, rel: &str) -> Result<RawRecord> {
         let text = fs::read_to_string(self.root.join(rel))?;
         let fm = frontmatter(&text).unwrap_or_default();
@@ -302,106 +290,6 @@ impl Vault {
             kind: fm.get("type").map(|v| scalar(v)),
             created: fm.get("created").map(|v| scalar(v)),
             tags: fm.get("tags").map(|v| list(v)).unwrap_or_default(),
-        })
-    }
-
-    // ---------------------------------------------------------------- commit
-
-    /// Commit the current vault state. With `compile`, the batch recorded by
-    /// the last `pending()` is marked compiled and its raw files are
-    /// committed; otherwise raw files are left out of the commit.
-    pub fn commit(&self, message: &str, compile: bool) -> Result<CommitOutcome> {
-        let message = one_line(message);
-        if message.is_empty() {
-            bail!("commit message must not be empty");
-        }
-        git::run(&self.root, &["add", "-A", "--", ".", ":(exclude)raw"])?;
-        // The board is never versioned. New vaults ignore it in .gitignore;
-        // this also covers vaults whose .gitignore predates the board. (An
-        // exclude pathspec cannot be used: git rejects it for ignored paths.)
-        git::run(
-            &self.root,
-            &[
-                "rm",
-                "-r",
-                "-q",
-                "--cached",
-                "--ignore-unmatch",
-                "--",
-                "board",
-                ".agent-context/board.lock",
-            ],
-        )?;
-
-        let mut batch: Vec<String> = Vec::new();
-        if compile {
-            let pending_file = self.root.join(PENDING_FILE);
-            let recorded: Vec<String> = match fs::read_to_string(&pending_file) {
-                Ok(s) => serde_json::from_str(&s).context("corrupt .agent-context/pending.json")?,
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    bail!("no pending batch recorded — run `agent-context pending` first")
-                }
-                Err(e) => return Err(e.into()),
-            };
-            let compiled = self.compiled()?;
-            batch = recorded
-                .into_iter()
-                .filter(|p| !compiled.contains(p) && self.root.join(p).is_file())
-                .collect();
-        }
-
-        if batch.is_empty() && !git::has_staged_changes(&self.root)? {
-            if compile {
-                let _ = fs::remove_file(self.root.join(PENDING_FILE));
-            }
-            return Ok(CommitOutcome {
-                committed: false,
-                commit: None,
-                raw_compiled: 0,
-            });
-        }
-
-        if !batch.is_empty() {
-            let mut f = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.root.join(COMPILED_FILE))?;
-            for p in &batch {
-                writeln!(f, "{p}")?;
-            }
-            let mut args = vec!["add", "--", COMPILED_FILE];
-            args.extend(batch.iter().map(String::as_str));
-            git::run(&self.root, &args)?;
-        }
-
-        let stamp = Local::now().format("%Y-%m-%d %H:%M");
-        let line = if compile {
-            format!("- {stamp} {message} (raw: {})\n", batch.len())
-        } else {
-            format!("- {stamp} {message}\n")
-        };
-        let mut log = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.root.join("log.md"))?;
-        log.write_all(line.as_bytes())?;
-        git::run(&self.root, &["add", "--", "log.md"])?;
-
-        let mut args = vec!["commit", "--quiet", "-m", message.as_str()];
-        let trailer;
-        if compile {
-            trailer = format!("{COMPILE_TRAILER}\nAgent-Context-Raw: {}", batch.len());
-            args.extend(["-m", trailer.as_str()]);
-        }
-        git::run(&self.root, &args)?;
-        if compile {
-            let _ = fs::remove_file(self.root.join(PENDING_FILE));
-        }
-        let head = git::run(&self.root, &["rev-parse", "--short", "HEAD"])?;
-        Ok(CommitOutcome {
-            committed: true,
-            commit: Some(head),
-            raw_compiled: batch.len(),
         })
     }
 
@@ -440,7 +328,7 @@ fn walk_md(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -508,13 +396,31 @@ fn or_dash(s: &str) -> &str {
     if t.is_empty() { "-" } else { t }
 }
 
+// Keep byte ranges intact on both LF and CRLF inputs. Only a line
+// consisting of a closing fence ends the header.
+fn split_frontmatter(text: &str) -> Option<(&str, &str)> {
+    let rest = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))?;
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end() == "---" {
+            return Some((
+                &rest[..offset],
+                rest[offset + line.len()..].trim_start_matches(['\r', '\n']),
+            ));
+        }
+        offset += line.len();
+    }
+    None
+}
+
 /// Minimal front-matter reader: `key: value` lines between leading `---`
 /// fences. Values are returned raw (see [`scalar`] / [`list`]).
 pub fn frontmatter(text: &str) -> Option<BTreeMap<String, String>> {
-    let rest = text.strip_prefix("---\n")?;
-    let end = rest.find("\n---")?;
+    let (header, _) = split_frontmatter(text)?;
     let mut map = BTreeMap::new();
-    for line in rest[..end].lines() {
+    for line in header.lines() {
         if let Some((k, v)) = line.split_once(':') {
             let k = k.trim();
             if !k.is_empty() && !k.starts_with('#') {
@@ -527,9 +433,8 @@ pub fn frontmatter(text: &str) -> Option<BTreeMap<String, String>> {
 
 /// Body after the front matter (or the whole text when there is none).
 pub fn body(text: &str) -> &str {
-    text.strip_prefix("---\n")
-        .and_then(|rest| rest.find("\n---").map(|end| &rest[end + 4..]))
-        .map(|b| b.trim_start_matches(|c| c != '\n').trim_start_matches('\n'))
+    split_frontmatter(text)
+        .map(|(_, body)| body)
         .unwrap_or(text)
 }
 
@@ -552,4 +457,21 @@ pub fn list(v: &str) -> Vec<String> {
         .map(|t| scalar(t.trim()))
         .filter(|t| !t.is_empty())
         .collect()
+}
+
+/// Opaque change token, not a credential. Include the identity so identical
+/// hand-written content under different keys cannot share a precondition.
+pub(crate) fn fingerprint(id: &str, bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(id.as_bytes());
+    hash.update([0]);
+    hash.update(bytes);
+    format!("{:x}", hash.finalize())[..24].to_owned()
+}
+
+pub(crate) fn random_id<const N: usize>() -> Result<String> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("OS randomness: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }

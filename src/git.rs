@@ -1,8 +1,8 @@
 //! Thin wrapper around the `git` executable.
 
 use anyhow::{Context, Result, bail};
-use std::path::Path;
 use std::process::Command;
+use std::{fs, path::Path};
 
 /// Run `git -C <repo> <args>` and return trimmed stdout.
 pub fn run(repo: &Path, args: &[&str]) -> Result<String> {
@@ -36,4 +36,28 @@ pub fn has_staged_changes(repo: &Path) -> Result<bool> {
         Some(1) => Ok(true),
         _ => bail!("git diff --cached failed"),
     }
+}
+
+pub(crate) fn worktree_lock(v: &crate::Vault) -> Result<fs::File> {
+    if fs::symlink_metadata(v.root().join(".agent-context"))
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        bail!("state directory must not be a symlink");
+    }
+    let dir = v.root().join(".agent-context/tmp");
+    if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("state directory must not be a symlink");
+    }
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("web.lock");
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("lock must not be a symlink");
+    }
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    f.lock()?;
+    Ok(f)
 }

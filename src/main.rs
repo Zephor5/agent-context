@@ -1,6 +1,15 @@
-use agent_context::{Vault, assets, board::Board, lint, mcp, vault::RawRecord};
+mod maintainer;
+mod migrate;
+mod service;
+use agent_context::{
+    Vault, assets,
+    board::{Board, Edit, Expected},
+    lint, mcp, reading, search,
+    vault::RawRecord,
+};
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+use service::Config;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -15,15 +24,78 @@ struct Cli {
     /// Vault directory (or set AGENT_CONTEXT_ROOT)
     #[arg(long, global = true, env = "AGENT_CONTEXT_ROOT")]
     root: Option<PathBuf>,
+    /// ID from maintainer begin, passed through the whole operation
+    #[arg(long, global = true, env = "AGENT_CONTEXT_MAINTAINER")]
+    maintainer: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Configure and verify selected clients without exposing MCP credentials
+    Setup(migrate::setup::Options),
+    /// Start or attach to the per-user service
+    Start {
+        #[arg(long)]
+        port: Option<u16>,
+        /// Register an explicit additional vault without changing the default
+        #[arg(long)]
+        add_vault: bool,
+        /// Bootstrap an empty managed vault only when no existing vault is found
+        #[arg(long)]
+        init_if_missing: bool,
+        #[arg(long)]
+        json: bool,
+        /// Private output for the DSH host. Never log or paste the result.
+        #[arg(long, requires = "json")]
+        credentials: bool,
+    },
+    /// Show the live service and registered roots
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Drain in-flight requests and release the listener
+    Stop,
+    /// Switch to this CLI build or restore the previous runtime
+    Restart {
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long,conflicts_with_all=["port","rotate_credentials"])]
+        rollback: bool,
+        #[arg(long)]
+        rotate_credentials: bool,
+    },
+    #[command(hide = true)]
+    Daemon,
+    #[command(hide = true)]
+    Login { directory: PathBuf },
+    /// Machine-readable transport compatibility information
+    Capabilities {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage per-user login startup
+    Service {
+        #[command(subcommand)]
+        action: service::startup::Action,
+    },
+    /// Print one private HTTP configuration snippet, including its MCP token
+    ClientConfig {
+        #[arg(value_enum)]
+        client: migrate::Client,
+    },
+    /// Inspect the service, vaults and remaining stdio registrations
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview, apply or roll back migration of supported client settings
+    Migrate(migrate::Options),
     /// Create a new vault from the template and initialise its git repository
     Init { dir: PathBuf },
-    /// Run the MCP server over stdio (wiki_capture/search/read, board_list/read/put/edit/delete)
+    /// Compatibility stdio MCP server, forwarding when a shared service is configured
     Serve,
     /// Open the local blackboard and Wiki in your browser (remembers this vault)
     Web {
@@ -31,14 +103,24 @@ enum Cmd {
         #[arg(long, conflicts_with = "port")]
         stdio: bool,
         /// Listen on this loopback port; 0 chooses an available port
-        #[arg(long, default_value_t = 7420)]
-        port: u16,
+        #[arg(long)]
+        port: Option<u16>,
         /// Print the URL without opening a browser
         #[arg(long)]
         no_open: bool,
     },
+    /// Begin, inspect, recover or release the single local maintainer (always JSON)
+    Maintainer {
+        #[command(subcommand)]
+        action: maintainer::Action,
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// List raw records not yet compiled, and remember them as the current batch
     Pending {
+        /// Inspect the backlog without starting or replacing a maintenance session
+        #[arg(long, alias = "dry-run")]
+        peek: bool,
         #[arg(long)]
         json: bool,
     },
@@ -62,6 +144,11 @@ enum Cmd {
         #[arg(value_enum)]
         name: PromptName,
     },
+    /// Read-only knowledge search and Markdown views
+    Wiki {
+        #[command(subcommand)]
+        cmd: WikiCmd,
+    },
     /// The machine-local blackboard under board/
     Board {
         #[command(subcommand)]
@@ -70,44 +157,101 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum WikiCmd {
+    /// Search pages and uncompiled notes
+    Search {
+        #[arg(required = true)]
+        terms: Vec<String>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Also search archived raw sources
+        #[arg(long)]
+        include_compiled: bool,
+        /// Return all previews instead of compacting hits after the first three
+        #[arg(long, value_enum, default_value = "compact")]
+        detail: search::Detail,
+    },
+    /// Read the original, an outline, an exact heading or a focused excerpt
+    Read {
+        path: String,
+        #[arg(long, value_enum)]
+        mode: Option<reading::Mode>,
+        #[arg(long)]
+        section: Option<String>,
+        /// Repeat for each term. Implies --mode auto.
+        #[arg(long = "term")]
+        terms: Vec<String>,
+        #[arg(long)]
+        if_revision: Option<String>,
+    },
+}
+
+#[derive(clap::Args)]
+struct Check {
+    /// Copy the opaque revision from the entry you reviewed
+    #[arg(long)]
+    expect_revision: Option<String>,
+    /// Check the legacy numeric version (0 for create only)
+    #[arg(long)]
+    expect_version: Option<u64>,
+}
+impl Check {
+    fn expected(&self) -> Expected<'_> {
+        Expected {
+            version: self.expect_version,
+            revision: self.expect_revision.as_deref(),
+        }
+    }
+}
+
+#[derive(Subcommand)]
 enum BoardCmd {
-    /// List entries (key, summary, updated_at), newest first
+    /// List entries, newest first. Use --snapshot to obtain a list revision.
     List {
-        /// Keywords that must all appear in the key or value
         query: Vec<String>,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        snapshot: bool,
+        #[arg(long)]
+        if_revision: Option<String>,
     },
-    /// Print one entry
+    /// Print one entry or one section, optionally only when changed
     Read {
         key: String,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        section: Option<String>,
+        #[arg(long)]
+        if_revision: Option<String>,
     },
-    /// Create or overwrite an entry; the value is read from stdin unless --value is given
+    /// Read value from stdin unless --value is given. Overwrites require a check.
     Put {
         key: String,
         #[arg(long)]
         value: Option<String>,
-        /// Only write if the entry is at this version (0 = must not exist)
-        #[arg(long)]
-        expect_version: Option<u64>,
+        #[command(flatten)]
+        check: Check,
     },
-    /// Replace the one occurrence of --old in an entry with --new
+    /// Replace unique text or the direct body of a Markdown section
     Edit {
         key: String,
-        /// Text to replace; must occur exactly once in the entry
+        #[arg(long, required_unless_present = "section", conflicts_with = "section")]
+        old: Option<String>,
         #[arg(long)]
-        old: String,
-        /// Replacement text ("" deletes --old)
+        section: Option<String>,
         #[arg(long)]
         new: String,
-        /// Only edit if the entry is at this version
-        #[arg(long)]
-        expect_version: Option<u64>,
+        #[command(flatten)]
+        check: Check,
     },
-    /// Delete an entry
-    Delete { key: String },
+    /// Delete a reviewed entry with --expect-revision or --expect-version
+    Delete {
+        key: String,
+        #[command(flatten)]
+        check: Check,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -125,21 +269,47 @@ fn main() -> ExitCode {
     }
 }
 
-/// `--root` / `AGENT_CONTEXT_ROOT`, else the current directory if it is a vault.
+/// `--root` / `AGENT_CONTEXT_ROOT`, then the current vault, then the shared default.
 fn open(root: Option<&Path>) -> Result<Vault> {
     if let Some(root) = root {
         return Vault::open(root);
     }
     let cwd = std::env::current_dir()?;
-    Vault::open(&cwd).map_err(|_| {
-        anyhow::anyhow!(
-            "no vault given: pass --root <dir>, set AGENT_CONTEXT_ROOT, or run inside a vault"
-        )
-    })
+    if let Ok(v) = Vault::open(&cwd) {
+        return Ok(v);
+    }
+    if let Some(c) = Config::read()? {
+        return Vault::open(c.default_root());
+    }
+    anyhow::bail!(
+        "no vault given: pass --root <dir>, set AGENT_CONTEXT_ROOT, or run inside a vault"
+    )
 }
 
 fn run() -> Result<ExitCode> {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) if err.use_stderr() && std::env::args_os().any(|a| a == "--json") => {
+            println!(
+                "{}",
+                serde_json::json!({"ok":false,"schema":1,"code":"invalid_arguments","next":"show_command_help"})
+            );
+            return Ok(ExitCode::from(2));
+        }
+        Err(err) => err.exit(),
+    };
+    let maintenance_json = matches!(
+        cli.cmd,
+        Cmd::Maintainer { .. } | Cmd::Pending { json: true, .. } | Cmd::Commit { json: true, .. }
+    );
+    let result = dispatch(cli);
+    if maintenance_json && let Err(e) = &result {
+        println!("{}", maintainer::error_json(e));
+    }
+    result
+}
+
+fn dispatch(cli: Cli) -> Result<ExitCode> {
     let root = cli.root.as_deref();
     match cli.cmd {
         Cmd::Init { dir } => {
@@ -149,30 +319,72 @@ fn run() -> Result<ExitCode> {
                 eprintln!("warning: {w}");
             }
         }
-        Cmd::Serve => {
-            let vault = open(root)?;
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?
-                .block_on(mcp::serve(vault))?;
-        }
-        Cmd::Web {
+        Cmd::Capabilities { .. } => println!(
+            "{}",
+            serde_json::json!({"name":"agent-context","api":service::API,"version":service::VERSION,"streamableHttp":true,"setup":{"schema":1,"clients":["codex","kiro","antigravity"],"modes":["preview","apply","check","rollback"]}})
+        ),
+        Cmd::Daemon => service::daemon()?,
+        Cmd::Login { directory } => service::startup::login(&directory)?,
+        Cmd::Start {
             port,
-            no_open,
-            stdio,
+            add_vault,
+            init_if_missing,
+            json,
+            credentials,
         } => {
-            let vault = agent_context::web::open_vault(root)?;
-            if stdio {
+            anyhow::ensure!(
+                !add_vault || root.is_some(),
+                "--add-vault requires an explicit --root or AGENT_CONTEXT_ROOT"
+            );
+            let (_, mount) = service::ensure_running(root, port, init_if_missing, add_vault)?;
+            show(service::status(credentials.then_some(&mount))?, json);
+        }
+        Cmd::Status { json } => show(service::status(None)?, json),
+        Cmd::Stop => service::stop()?,
+        Cmd::Restart {
+            port,
+            rollback,
+            rotate_credentials,
+        } => {
+            service::restart(port, rollback, rotate_credentials)?;
+            show(service::status(None)?, false);
+        }
+        Cmd::Service { action } => return service::startup::run(action, root),
+        Cmd::ClientConfig { client } => migrate::snippet(client, root)?,
+        Cmd::Doctor { json: false } => migrate::doctor(root)?,
+        Cmd::Doctor { json: true } => return Ok(migrate::setup::report(None, root)),
+        Cmd::Setup(opts) => return Ok(migrate::setup::report(Some(opts), root)),
+        Cmd::Migrate(opts) => migrate::run(opts, root)?,
+        Cmd::Serve | Cmd::Web { stdio: true, .. } => {
+            let web = matches!(cli.cmd, Cmd::Web { .. });
+            let vault = if web && root.is_none() && Config::read()?.is_none() {
+                agent_context::web::open_vault(root)?
+            } else {
+                open(root)?
+            };
+            if Config::read()?.is_some() {
+                // Old explicitly configured roots remain isolated behind their own credentials.
+                let (cfg, m) =
+                    service::ensure_running(Some(vault.root()), None, false, root.is_some())?;
+                service::bridge(&cfg, &m, web)?;
+            } else if web {
                 agent_context::web::serve_stdio(vault)?;
             } else {
-                tokio::runtime::Builder::new_multi_thread()
+                tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?
-                    .block_on(agent_context::web::serve(vault, port, !no_open))?;
+                    .block_on(mcp::serve(vault))?;
             }
         }
-        Cmd::Pending { json } => {
-            let records = open(root)?.pending()?;
+        Cmd::Web { port, no_open, .. } => service::web(root, port, !no_open)?,
+        Cmd::Maintainer { action, .. } => maintainer::run(action, root, cli.maintainer.as_deref())?,
+        Cmd::Pending { json, peek } => {
+            let vault = open(root)?;
+            let records = if peek {
+                vault.peek()?
+            } else {
+                maintainer::pending(&vault, cli.maintainer.as_deref())?
+            };
             if json {
                 println!("{}", serde_json::to_string_pretty(&records)?);
             } else {
@@ -184,7 +396,8 @@ fn run() -> Result<ExitCode> {
             compile,
             json,
         } => {
-            let outcome = open(root)?.commit(&message, compile)?;
+            let outcome =
+                maintainer::commit(&open(root)?, cli.maintainer.as_deref(), &message, compile)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&outcome)?);
             } else if let Some(c) = &outcome.commit {
@@ -207,6 +420,38 @@ fn run() -> Result<ExitCode> {
         Cmd::Prompt { name } => match name {
             PromptName::Maintainer => print!("{}", assets::MAINTAINER_PROMPT),
         },
+        Cmd::Wiki { cmd } => {
+            let vault = open(root)?;
+            match cmd {
+                WikiCmd::Search {
+                    terms,
+                    limit,
+                    include_compiled,
+                    detail,
+                } => {
+                    let hits =
+                        search::search_with_history(&vault, &terms, limit, include_compiled)?;
+                    println!("{}", search::results_json(&hits, detail)?);
+                }
+                WikiCmd::Read {
+                    path,
+                    mode,
+                    section,
+                    terms,
+                    if_revision,
+                } => print!(
+                    "{}",
+                    reading::read(
+                        &vault,
+                        &path,
+                        mode,
+                        section.as_deref(),
+                        &terms,
+                        if_revision.as_deref()
+                    )?
+                ),
+            }
+        }
         Cmd::Board { cmd } => {
             let vault = open(root)?;
             run_board(&Board::new(&vault), cmd)?;
@@ -217,61 +462,97 @@ fn run() -> Result<ExitCode> {
 
 fn run_board(board: &Board, cmd: BoardCmd) -> Result<()> {
     match cmd {
-        BoardCmd::List { query, json } => {
+        BoardCmd::List {
+            query,
+            json,
+            snapshot,
+            if_revision,
+        } => {
             let q = query.join(" ");
-            let entries = board.list(Some(&q))?;
+            let snap = board.snapshot(Some(&q), if_revision.as_deref())?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&entries)?);
-            } else if entries.is_empty() {
-                println!("board is empty");
+                if snapshot || if_revision.is_some() {
+                    println!("{}", serde_json::to_string(&snap)?);
+                } else {
+                    println!("{}", serde_json::to_string(&snap.entries)?);
+                }
             } else {
-                for e in &entries {
-                    println!("{}  {}  {}", e.updated_at, e.key, e.summary);
+                if snapshot || if_revision.is_some() {
+                    println!("revision {}", snap.revision)
+                }
+                match snap.entries {
+                    None => println!("unchanged"),
+                    Some(rows) if rows.is_empty() => println!("board is empty"),
+                    Some(rows) => {
+                        for row in rows {
+                            println!(
+                                "{}  {}  v{}  {}  {}",
+                                row.updated_at, row.key, row.version, row.revision, row.summary
+                            )
+                        }
+                    }
                 }
             }
         }
-        BoardCmd::Read { key, json } => {
-            let item = board.read(&key)?;
+        BoardCmd::Read {
+            key,
+            json,
+            section,
+            if_revision,
+        } => {
+            let item = board.view(&key, section.as_deref(), if_revision.as_deref())?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&item)?);
+                println!("{}", serde_json::to_string(&item)?)
+            } else if item.unchanged {
+                println!("unchanged {}", item.revision)
             } else {
                 println!(
-                    "{}  (version {}, updated {})\n\n{}",
-                    item.key, item.version, item.updated_at, item.value
-                );
+                    "{}  (version {}, revision {}, updated {})\n\n{}",
+                    item.key,
+                    item.version,
+                    item.revision,
+                    item.updated_at.unwrap_or_default(),
+                    item.value.unwrap_or_default()
+                )
             }
         }
-        BoardCmd::Put {
-            key,
-            value,
-            expect_version,
-        } => {
-            let value = match value {
-                Some(v) => v,
-                None => {
-                    let mut s = String::new();
-                    std::io::stdin().read_to_string(&mut s)?;
-                    s
-                }
-            };
-            let w = board.put(&key, &value, expect_version)?;
-            println!("{} -> version {}", w.key, w.version);
+        BoardCmd::Put { key, value, check } => {
+            let mut text = String::new();
+            if let Some(v) = value {
+                text = v
+            } else {
+                std::io::stdin().read_to_string(&mut text)?;
+            }
+            let w = board.put_checked(&key, &text, check.expected())?;
+            println!(
+                "{} -> version {}, revision {}",
+                w.key, w.version, w.revision
+            );
         }
         BoardCmd::Edit {
             key,
             old,
             new,
-            expect_version,
+            section,
+            check,
         } => {
-            let w = board.edit(&key, &old, &new, expect_version)?;
-            println!("{} -> version {}", w.key, w.version);
+            let target = match (old.as_deref(), section.as_deref()) {
+                (Some(text), None) => Edit::Text(text),
+                (None, Some(title)) => Edit::Section(title),
+                _ => anyhow::bail!("supply exactly one of --old or --section"),
+            };
+            let w = board.edit_checked(&key, target, &new, check.expected())?;
+            println!(
+                "{} -> version {}, revision {}",
+                w.key, w.version, w.revision
+            );
         }
-        BoardCmd::Delete { key } => {
-            let d = board.delete(&key)?;
-            if d.deleted {
-                println!("deleted {}", d.key);
+        BoardCmd::Delete { key, check } => {
+            let deleted = board.delete_if(&key, check.expected())?;
+            if deleted.deleted {
+                println!("deleted {}", deleted.key)
             } else {
-                println!("no entry {}", d.key);
+                println!("no entry {}", deleted.key)
             }
         }
     }
@@ -312,4 +593,30 @@ fn print_lint(r: &lint::Report) {
         println!("invalid raw   {}: {}", i.path, i.problem);
     }
     println!("{} issue(s)", r.issue_count());
+}
+
+fn show(data: serde_json::Value, json: bool) {
+    if json {
+        println!("{data}");
+        return;
+    }
+    if data["running"] == true {
+        println!(
+            "agent-context {} (API {}, pid {}, {} connections, {} requests) {}",
+            data["version"].as_str().unwrap_or("?"),
+            data["api"],
+            data["pid"],
+            data["connections"],
+            data["requests"],
+            data["url"].as_str().unwrap_or("")
+        );
+    } else {
+        println!("agent-context stopped")
+    }
+    if data["upgrade_available"] == true {
+        println!("A newer CLI is installed. Use agent-context restart to activate it.");
+    }
+    if let Some(path) = data["root"].as_str() {
+        println!("Vault: {path}")
+    }
 }

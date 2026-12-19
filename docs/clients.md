@@ -1,8 +1,24 @@
 # 接入 agent 工具
 
-每个 agent 工具要做两件事：注册 MCP 服务，在全局指令里加入使用规则。每个工具只需配置一次，之后在这个工具的任意项目、任意会话里，都能写入和检索同一个 vault。
+## 1. 安装和启用
 
-## 1. 注册 MCP 服务
+首次接入优先使用 [Agent 安装入口](../INSTALL.md)。`setup` 能从空配置开始，能按客户端选择迁移 stdio 条目，也能保留原有的权限设置。命令示例中的 `codex` 可换成 `kiro` 或 `agy`。
+
+```sh
+agent-context setup --client codex --dry-run --json
+agent-context setup --client codex --apply --json
+agent-context setup --client codex --check --json
+```
+
+默认只配置 MCP。需要主动检索规则时加 `--rules`，详见第 2 节。DSH 由插件接入，不要重复注册。若只想迁移已有客户端而不创建新条目，见[升级指南](service.md)。
+
+### 手工配置 HTTP
+
+自定义配置管理器可用 `agent-context client-config codex`、`agent-context client-config kiro` 或 `agent-context client-config antigravity` 生成私有片段。命令输出包含长期令牌，只在可信的本机配置流程内传递，不要发到聊天或放进项目。HTTP 客户端重连前需先启动服务。
+
+### 旧客户端的 stdio 兼容方式
+
+只为不支持 HTTP 的客户端保留。每条 stdio 连接需要一个进程。
 
 | 设置项 | 取值 |
 |---|---|
@@ -13,14 +29,14 @@
 | 作用范围 | 用户级 / 全局，不要按项目配置。目的就是在任何地方工作时都能写入。 |
 | 审批 | 可选。这些工具只读取 vault、向 `raw/` 追加、写 `board/`，设成免审批是合理的。有些工具在非交互运行时会直接拒绝未审批的 MCP 调用。 |
 
-## 2. 加上全局使用规则
+## 2. 按需启用全局使用规则
 
-将 [客户端指令模板](../templates/agent-context.md) 加入工具的用户级 / 全局指令；已有 `agent-context` 段落时替换该段，保留其他指令。
+`setup --client codex --rules --apply` 会安装可识别、可回退的指令段，保留无关内容。仓库的[完整模板](../templates/agent-context.md)包含自动记录授权，只在用户明确授权时使用 `--auto-capture` 安装。
 
 模板包含三类规则：
 
-- **主动检索**：接手项目任务时先搜索，对相关结果读全文，并核对适用范围。
-- **自动沉淀**：采用该模板即授权 agent 对有复用价值的已验证结论自动 capture；写入前查重，记录证据和适用范围。
+- **主动检索**：接手项目任务时先搜索，对相关结果沿用原搜索词读取长页节选，核对适用范围与冲突。需要完整证据时读全文。
+- **沉淀知识**　按用户的授权范围记录，写入前查重，保留依据和适用范围。
 - **黑板协作**：使用共享资源或接手跨工具工作前查看黑板，随状态变化更新，完成且资源释放后清理。
 
 可按个人偏好调整模板。`templates/vault/AGENTS.md` 是维护员在 vault 内使用的规则，不是客户端全局指令。
@@ -31,7 +47,7 @@
 
 不要在真实 vault 上测试 `wiki_capture`、`board_put` 或 `board_edit`：raw 记录只追加不修改，测试记录会永久留下。要试写入，先用 `agent-context init <临时目录>` 建一个临时 vault，测试时把 `AGENT_CONTEXT_ROOT` 指向它。
 
-## 参考配置
+## 旧版 stdio 参考配置
 
 把 `/abs/agent-context` 换成程序路径，`/abs/vault` 换成 vault 路径。Codex CLI 和 Kiro CLI 已经完整实测过；Claude Code 和 Cursor 的配置是按各自官方文档写的，没有实测。
 
@@ -82,15 +98,6 @@ kiro-cli mcp add --name agent-context --scope global \
 
 其他工具按第 1 步的设置项，对应到它自己的 MCP 配置即可。
 
-## 交给 agent 来配
+## 交给 Agent 来配
 
-把下面这段填好占位符，粘贴到要接入的工具里：
-
-```text
-按照 <agent-context 仓库路径>/docs/clients.md，把 agent-context MCP 服务接入当前这个工具。
-程序路径：<`command -v agent-context` 的输出>。vault：<vault 的绝对路径>。
-在用户级/全局范围注册，将 templates/agent-context.md 的内容加入这个工具的全局指令；已有 agent-context 段落时替换该段，保留其他指令。然后告诉我改了哪些地方。
-只用 wiki_search 和 board_list 做检查；不要对这个 vault 调用 wiki_capture、board_put 或 board_edit。
-```
-
-配置完重启工具（或开一个新会话），让它加载这个服务。
+> 按 INSTALL.md 将 Agent Context 接入当前客户端。预览写入范围，保留已有配置和审批，用只读查询验证。不要输出凭据，不自动启用长期写入授权。告诉我是否还需要重载客户端。

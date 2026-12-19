@@ -317,3 +317,13 @@ fn lint_reports_structural_issues() {
     );
     assert!(r.invalid_raw[1].problem.contains("rumour"));
 }
+
+#[test]
+fn captures_do_not_share_a_repeatable_suffix_sequence() {
+    let (_tmp, v) = new_vault("capture-seed");
+    for _ in 0..12 {
+        fastrand::seed(77);
+        v.capture(&note("same")).unwrap();
+    }
+    assert_eq!(v.raw_files().unwrap().len(), 12);
+}

@@ -6,9 +6,32 @@ let toastTimer;
 let pointerDown = false, listHtml;
 function readingSelection() { const selection = window.getSelection(); return pointerDown || !!selection && !selection.isCollapsed; }
 function toast(message) { $('toast').textContent = message; $('toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').hidden = true, 6000); }
+// Standalone Web exchanges a short-lived, one-use fragment. The DSH frame
+// uses its host bridge instead and never receives a service credential.
+let pendingTicket;
+async function browserSession() {
+  if (window.agentContextApi) return;
+  if (!pendingTicket) {
+    pendingTicket = new URLSearchParams((location.hash || '').slice(1)).get('ticket');
+    if (!pendingTicket) return;
+    history.replaceState(null, '', location.pathname + location.search);
+    sessionStorage.removeItem('agent-context-session');
+  }
+  // Retain the ticket only in memory while the service is unreachable.
+  const reply = await fetch('/_session', { method: 'POST', redirect: 'error', headers: {Authorization: 'Bearer ' + pendingTicket} });
+  if (!reply.ok) {
+    if (reply.status === 401) pendingTicket = null;
+    throw Object.assign(new Error('会话连接失败'), { status: reply.status });
+  }
+  const { session } = await reply.json();
+  if (!session) throw new Error('无效的会话响应');
+  sessionStorage.setItem('agent-context-session', session);
+  pendingTicket = null;
+}
 async function api(path, method = 'GET', body) {
   if (window.agentContextApi) return window.agentContextApi(path, method, body);
-  const response = await fetch(path, {method, headers: {'Content-Type': 'application/json', 'X-Agent-Context': '1'}, ...(body === undefined ? {} : {body: JSON.stringify(body)})});
+  const session = window.sessionStorage?.getItem('agent-context-session');
+  const response = await fetch(path, {method, redirect: 'error', headers: {...(session ? {Authorization: 'Bearer ' + session} : {}), 'Content-Type': 'application/json', 'X-Agent-Context': '1'}, ...(body === undefined ? {} : {body: JSON.stringify(body)})});
   const content = await response.text();
   let data; try { data = JSON.parse(content); } catch { data = {error: content}; }
   if (!response.ok) { const error = new Error(data.error || `请求失败 (${response.status})`); error.status = response.status; throw error; }
@@ -37,7 +60,7 @@ function rememberDraft() {
   window.agentContextSaveDraft(draft);
 }
 function currentItem() { return state.data[state.area].find(row => (row.key || row.path) === state.selected); }
-function fingerprint(row) { return !row ? null : state.area === 'board' ? JSON.stringify([row.version,row.value,row.updated_at]) : row.revision; }
+function fingerprint(row) { return !row ? null : state.area === 'board' ? (row.revision || JSON.stringify([row.version,row.value,row.updated_at])) : row.revision; }
 function boardTitle(row) { return row.value.split('\n').find(s => s.trim())?.replace(/^#+\s*/, '').slice(0, 90) || row.key; }
 function boardSummary(row) { const lines = row.value.trim().split('\n'); return lines.slice(1).filter(s => s.trim() && !s.startsWith('#')).join(' ').slice(0, 160); }
 function time(value) { const d = new Date(value); return Number.isNaN(d.valueOf()) ? value : new Intl.DateTimeFormat('zh-CN', {month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(d); }
@@ -130,17 +153,26 @@ async function switchArea(area) {
   $('query').value = ''; chrome(); renderList(); $('items').scrollTop = 0; showReader();
   if (area !== 'board' && window.innerWidth > 760 && state.data[area].length) await select(state.data[area][0].path);
 }
-async function refresh(manual = false) {
+async function refresh(manual = false, initial = false) {
   const paused = () => !manual && readingSelection();
-  if (state.refreshing || state.busy || paused()) return;
+  if (state.refreshing || state.busy || paused() || (!manual && !initial && document.hidden)) return;
   state.refreshing = true;
   try {
-    const data = await api('/api/catalog');
-    if (state.busy || paused()) return;
+    if (!state.data.root) await browserSession();
+    const prior = state.data;
+    const revisions = manual ? null : prior.revisions;
+    const query = revisions ? '?' + new URLSearchParams({
+      if_board: revisions.board, if_wiki: revisions.wiki, if_raw: revisions.raw,
+    }) : '';
+    const delta = await api('/api/catalog' + query);
+    if (state.busy || paused() || state.data !== prior) return;
+    const data = { ...prior, ...delta };
     // Compare against the displayed document so a deferred update is retried.
     const before = fingerprint(state.doc); state.data = data;
     $('vault-name').textContent = data.root; $('connection').textContent = '● 本机已连接';
-    const after = fingerprint(currentItem()); chrome(); renderList();
+    const after = fingerprint(currentItem());
+    if (!manual && before === after && !delta.board && !delta.wiki && !delta.raw) return;
+    chrome(); renderList();
     if (state.selected && before !== after && !state.fresh) {
       if (state.editing) { state.external = true; $('external-message').textContent = after ? '内容已有更新，当前草稿已保留。' : '这条内容已被删除，当前草稿已保留。'; chrome(); }
       else if (after) {
@@ -149,7 +181,7 @@ async function refresh(manual = false) {
       } else { state.doc = null; state.selected = null; showReader(); }
     }
     if (manual) toast('内容已刷新');
-  } catch (e) { $('connection').textContent = '连接中断 · 自动重试'; if (manual) toast(e.message); }
+  } catch (e) { $('connection').textContent = e.status === 401 ? '请重新运行 agent-context web 打开工作台' : '连接中断 · 自动重试'; if (manual) toast(e.message); }
   finally { state.refreshing = false; }
 }
 function edit(fresh = false) {
@@ -169,7 +201,7 @@ async function save() {
   if (!key || !text.trim()) return toast('请填写名称和正文');
   const area = state.area; state.busy = true; chrome();
   try {
-    if (area === 'board') await api('/api/board','POST',{key,value:text,expect_version:state.fresh ? 0 : state.doc.version});
+    if (area === 'board') await api('/api/board','POST',{key,value:text,expect_version:state.fresh ? 0 : state.doc.version,expect_revision:state.fresh ? undefined : state.doc.revision});
     else await api('/api/document','PUT',{path:key,text,expected_revision:state.fresh ? null : state.doc.revision});
     state.editing = false; state.fresh = false; state.external = false; state.selected = key;
     // Read the canonical saved text/version (board writes trim whitespace).
@@ -191,7 +223,7 @@ async function remove() {
   const doc = state.doc; if (!doc || state.busy) return;
   if (!await modal({title:'删除黑板记录',message:`将删除 ${doc.key}。黑板没有 Git 历史，删除后无法在页面中撤销。`,confirm:'删除记录'})) return;
   state.busy = true; chrome();
-  try { await api('/api/board','DELETE',{key:doc.key,expect_version:doc.version}); state.doc = null; state.selected = null; state.boardOpen = false; state.data = await api('/api/catalog'); renderList(); showReader(); toast('记录已删除'); }
+  try { await api('/api/board','DELETE',{key:doc.key,expect_version:doc.version,expect_revision:doc.revision}); state.doc = null; state.selected = null; state.boardOpen = false; state.data = await api('/api/catalog'); renderList(); showReader(); toast('记录已删除'); }
   catch (e) { toast(e.message); }
   finally { state.busy = false; chrome(); }
 }
@@ -232,7 +264,11 @@ if (window.agentContextApi) {
 
 (async () => {
   const draft = await window.agentContextSavedDraft;
-  await refresh();
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) return refresh();
+  });
+  setInterval(() => refresh(), 3000);
+  await refresh(false, true);
   if (draft && draft.root === state.data.root && ['board','wiki'].includes(draft.area)) {
     state.area = draft.area; state.selected = draft.selected; state.doc = draft.doc;
     edit(draft.fresh);
@@ -244,5 +280,4 @@ if (window.agentContextApi) {
     else { chrome(); renderList(); }
   }
   trackEmbeddedDraft = true;
-  setInterval(() => refresh(), 3000);
 })();

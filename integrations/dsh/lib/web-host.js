@@ -1,8 +1,4 @@
-// One route owner per bundle, with one lazily started stdio worker per enabled vault.
-import { spawn } from 'node:child_process';
-import { createInterface } from 'node:readline';
-import { fileURLToPath } from 'node:url';
-
+// Keep browser requests on the Host bridge. Only this process sees the Web credential.
 const hosts = new WeakMap();
 function vaults(ctx) {
   // Cordis 4.2 exposes Context.root as a global symbol. Reading the old
@@ -12,60 +8,34 @@ function vaults(ctx) {
   return hosts.get(root);
 }
 
-function backend(root) {
-  const executable = fileURLToPath(
-    new URL(
-      `../native/${process.platform}-${process.arch}/agent-context${process.platform === 'win32' ? '.exe' : ''}`,
-      import.meta.url,
-    ),
-  );
-  let active;
-  function stop(session, error) {
-    if (active === session) active = undefined;
-    session.child.kill();
-    for (const request of session.pending.splice(0)) request.reject(error);
-  }
-  function start() {
-    const child = spawn(executable, ['--root', root, 'web', '--stdio'], {
-      env: { ...process.env, AGENT_CONTEXT_ROOT: root },
-      stdio: ['pipe', 'pipe', 'ignore'],
-      windowsHide: true,
-    });
-    const session = { child, pending: [] };
-    active = session;
-    createInterface({ input: child.stdout }).on('line', (line) => {
-      const request = session.pending[0];
-      if (!request) return;
-      try {
-        const reply = JSON.parse(line);
-        session.pending.shift();
-        request.resolve(reply);
-      } catch (error) {
-        stop(session, error);
-      }
-    });
-    child.stdin.on('error', (error) => stop(session, error));
-    child.on('error', (error) => stop(session, error));
-    child.once('close', () => stop(session, new Error('Agent Context web backend closed')));
-    return session;
-  }
+function backend({url, webToken}) {
+  const controller = new AbortController();
   return {
-    request(input) {
-      const session = active ?? start();
-      return new Promise((resolve, reject) => {
-        session.pending.push({ resolve, reject });
-        session.child.stdin.write(JSON.stringify(input) + '\n');
+    async request({path, method, body}) {
+      const response = await fetch(url + path, {
+        method, redirect: 'error',
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(60000)]),
+        headers: { 'content-type': 'application/json', 'x-agent-context': '1',
+                   authorization: 'Bearer ' + webToken },
+        ...(method === 'GET' || body === undefined ? {} : { body: JSON.stringify(body) }),
       });
+      const text = await response.text();
+      try {
+        return { status: response.status, body: JSON.parse(text) };
+      } catch {
+        // Keep upstream failures distinct from transport errors. A successful
+        // response without JSON cannot be consumed by the workbench.
+        const status = response.status >= 400 ? response.status : 502;
+        return { status, body: { error: text.trim() || 'HTTP ' + response.status } };
+      }
     },
-    close() {
-      if (active) stop(active, new Error('Vault disabled'));
-    },
+    close() { controller.abort(); },
   };
 }
 
 export function attachVault(ctx, registration) {
   const list = vaults(ctx);
-  const server = backend(registration.vaultRoot);
+  const server = backend(registration);
   list.set(registration.serverName, server);
   return () => {
     if (list.get(registration.serverName) === server) list.delete(registration.serverName);

@@ -8,10 +8,13 @@
 
 pub mod assets;
 pub mod board;
+mod compile;
 pub mod git;
 pub mod lint;
 pub mod mcp;
+pub mod reading;
 pub mod search;
+mod sections;
 pub mod vault;
 pub mod web;
 

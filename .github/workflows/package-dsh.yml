@@ -43,6 +43,8 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
+      - run: python3 -IB tests/test_install.py
+      - run: cargo test --locked && node --test tests/web-selection.test.cjs
       - run: npm test --prefix integrations/dsh && npm run build:web --prefix integrations/dsh
 
   native:
@@ -70,6 +72,7 @@ jobs:
       - name: Build CLI
         run: |
           rustup target add ${{ matrix.target }}
+          cargo test --locked --test service --target ${{ matrix.target }}
           cargo build --locked --release --target ${{ matrix.target }}
           dest=integrations/dsh/native/${{ matrix.platform }}
           mkdir -p "$dest"

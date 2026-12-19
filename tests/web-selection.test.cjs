@@ -8,7 +8,7 @@ const row = (version = 1) => ({ key: 'repo:test', value: `正文 ${version}`, ve
 const catalog = (rows = [row()]) => ({ root: 'test', board: rows, wiki: [], raw: [] });
 
 // Run the actual app with a minimal DOM adapter; writes count node replacements.
-async function app() {
+async function app({ ticket, hidden = false, exchange } = {}) {
   const elements = new Map(), events = new Map();
   const element = id => {
     if (!elements.has(id)) elements.set(id, {
@@ -26,22 +26,35 @@ async function app() {
       if (path === '/api/preview') return { html: `<p>${JSON.parse(options.body).text}</p>` };
       throw new Error(`Unexpected request: ${path}`);
     },
-    event(name) { events.get(name)?.(); },
+    event(name) { return events.get(name)?.(); },
   };
+  const storage = new Map();
+  const sessionStorage = {
+    setItem: (key, value) => storage.set(key, value),
+    getItem: key => storage.get(key),
+    removeItem: key => storage.delete(key),
+  };
+  const location = { search: '', origin: 'http://localhost', pathname: '/', hash: ticket ? '#ticket=' + ticket : '' };
   const context = vm.createContext({
+    location, sessionStorage, history: { replaceState() { location.hash = ''; } },
     document: {
+      hidden, addEventListener: (name, callback) => events.set(name, callback),
       getElementById: element, querySelectorAll: () => [],
       createTreeWalker: () => ({ nextNode: () => false }),
     },
     window: {
+      sessionStorage,
       getSelection: () => ({ isCollapsed: !host.selected }),
       addEventListener: (name, callback) => events.set(name, callback),
     },
-    location: { search: '', origin: 'http://localhost' },
     NodeFilter: { SHOW_TEXT: 4 }, URLSearchParams, URL,
     setTimeout() {}, clearTimeout() {}, setInterval(callback) { host.poll = callback; },
     async fetch(path, options) {
       host.requests++;
+      if (path === '/_session') return exchange(options);
+      if (ticket && options.headers.Authorization !== 'Bearer granted') {
+        return { ok: false, status: 401, text: async () => '{"error":"unauthorized"}' };
+      }
       const data = await host.respond(path, options);
       return { ok: true, text: async () => JSON.stringify(data) };
     },
@@ -49,7 +62,7 @@ async function app() {
   host.run = code => vm.runInContext(code, context);
   host.element = element;
   await vm.runInContext(source, context);
-  await host.run("select('repo:test')");
+  if (!ticket && !hidden) await host.run("select('repo:test')");
   return host;
 }
 
@@ -150,4 +163,73 @@ test('manual refresh remains explicit and edited drafts remain intact', async ()
   assert.equal(host.run('state.external'), true);
   assert.equal(host.run('state.doc.version'), 2);
   assert.equal(host.element('source').value, '未保存的草稿');
+});
+
+test('polls reuse unchanged lists and preserve the displayed revision until refresh succeeds', async () => {
+  const host = await app();
+  host.run("state.data.revisions={board:'b',wiki:'w',raw:'r'}");
+  const prior = host.respond.bind(host);
+  const urls = [];
+  host.respond = async (url, opts) => {
+    urls.push(url);
+    if (url.includes('if_board=')) return {
+      root:'test', revisions:{board:'b2',wiki:'w',raw:'r'},
+      board:[{...row(2),revision:'new'}],
+    };
+    return prior(url,opts);
+  };
+  await host.poll();
+  assert.equal(urls[0], '/api/catalog?if_board=b&if_wiki=w&if_raw=r');
+  assert.equal(host.run('state.doc.revision'),'new');
+  assert.equal(host.run('state.data.wiki.length'),0);
+  host.run('document.hidden=true');
+  const count=urls.length;
+  await host.poll();
+  assert.equal(urls.length,count);
+  await host.run('refresh(true)');
+  assert.equal(urls[count],'/api/catalog');
+});
+
+test('a transient ticket exchange failure leaves a working retry loop', async () => {
+  let attempts = 0;
+  const host = await app({ ticket: 'demo', exchange: async options => {
+    assert.equal(options.headers.Authorization, 'Bearer demo');
+    if (++attempts === 1) throw new TypeError('offline');
+    return { ok: true, json: async () => ({ session: 'granted' }) };
+  } });
+  assert.equal(host.run('location.hash'), '');
+  assert.match(host.element('connection').textContent, /连接中断/);
+  await host.poll();
+  assert.equal(host.run('state.data.root'), 'test');
+  assert.match(host.element('connection').textContent, /已连接/);
+  await host.poll();
+  assert.equal(attempts, 2);
+});
+
+test('a background tab loads and refreshes immediately on visibility without bypassing selections', async () => {
+  const host = await app({ hidden: true });
+  const before = host.requests;
+  await host.poll();
+  assert.equal(host.requests, before);
+  host.data = catalog([row(2)]);
+  host.run('document.hidden = false');
+  await host.event('visibilitychange');
+  assert.equal(host.run('state.data.board[0]?.version'), 2);
+  host.selected = true;
+  host.data = catalog([row(3)]);
+  await host.event('visibilitychange');
+  assert.equal(host.run('state.data.board[0]?.version'), 2);
+});
+
+test('a rejected ticket requests a new link instead of repeatedly exchanging it', async () => {
+  let attempts = 0;
+  const host = await app({ ticket: 'expired', exchange: async () => {
+    attempts++;
+    return { ok: false, status: 401 };
+  } });
+  assert.match(host.element('connection').textContent, /重新运行 agent-context web/);
+  assert.equal(host.run('location.hash'), '');
+  await host.poll();
+  assert.match(host.element('connection').textContent, /重新运行 agent-context web/);
+  assert.equal(attempts, 1);
 });

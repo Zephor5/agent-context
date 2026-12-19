@@ -8,10 +8,13 @@
 //! `board/repo/harness/handoff.md` and stays readable in any editor.
 //!
 //! The board is a note, not a lock: it never decides whether a resource is
-//! free. `expect_version` only prevents two writers from silently overwriting
-//! each other's update of the same entry.
+//! free. Revisions bind a precondition to the file contents and write ID.
+//! Positive numeric versions remain accepted for legacy clients.
 
-use crate::vault::{self, Vault};
+use crate::{
+    sections::{self, Outline},
+    vault::{self, Vault},
+};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, FixedOffset, Local, SecondsFormat};
 use serde::Serialize;
@@ -30,11 +33,14 @@ pub struct Entry {
     pub key: String,
     pub summary: String,
     pub updated_at: String,
+    pub version: u64,
+    pub revision: String,
 }
 
 /// A full entry, as returned by `board_read`.
 #[derive(Debug, Clone, Serialize)]
 pub struct Item {
+    pub revision: String,
     pub key: String,
     pub version: u64,
     pub updated_at: String,
@@ -43,6 +49,7 @@ pub struct Item {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Written {
+    pub revision: String,
     pub key: String,
     pub version: u64,
 }
@@ -51,6 +58,64 @@ pub struct Written {
 pub struct Deleted {
     pub key: String,
     pub deleted: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Expected<'a> {
+    pub version: Option<u64>,
+    pub revision: Option<&'a str>,
+}
+
+impl Expected<'_> {
+    fn check(&self, key: &str, current: Option<&Item>, required: bool) -> Result<()> {
+        if required && current.is_some() && self.version.is_none() && self.revision.is_none() {
+            bail!(
+                "version conflict on {key:?}: read the entry first, then supply expect_revision or expect_version"
+            );
+        }
+        if let Some(rev) = self.revision
+            && current.is_none_or(|item| item.revision != rev)
+        {
+            bail!("revision conflict on {key:?}: read the current entry, merge and retry");
+        }
+        let version = current.map_or(0, |x| x.version);
+        if let Some(expected) = self.version
+            && (version != expected || (expected == 0 && current.is_some()))
+        {
+            bail!(
+                "version conflict on {key:?}: expected {expected}, current is {version}; read again, merge and retry"
+            );
+        }
+        Ok(())
+    }
+}
+
+pub enum Edit<'a> {
+    Text(&'a str),
+    Section(&'a str),
+}
+
+#[derive(Serialize)]
+pub struct Snapshot {
+    pub revision: String,
+    pub unchanged: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entries: Option<Vec<Entry>>,
+}
+
+#[derive(Serialize)]
+pub struct View {
+    pub key: String,
+    pub version: u64,
+    pub revision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unchanged: bool,
 }
 
 pub struct Board<'a> {
@@ -96,6 +161,8 @@ impl<'a> Board<'a> {
                 ts,
                 Entry {
                     summary: summary(&item.value),
+                    version: item.version,
+                    revision: item.revision,
                     key: item.key,
                     updated_at: item.updated_at,
                 },
@@ -118,85 +185,141 @@ impl<'a> Board<'a> {
         }
     }
 
-    /// Create or overwrite `key`. With `expect_version`, the write only
-    /// happens if the entry's current version matches (0 = must not exist).
-    pub fn put(&self, key: &str, value: &str, expect_version: Option<u64>) -> Result<Written> {
+    /// Hash the entire filtered list, including membership and revisions.
+    pub fn snapshot(&self, query: Option<&str>, known: Option<&str>) -> Result<Snapshot> {
+        let entries = self.list(query)?;
+        let revision =
+            vault::fingerprint(query.unwrap_or_default(), &serde_json::to_vec(&entries)?);
+        let unchanged = known == Some(revision.as_str());
+        Ok(Snapshot {
+            revision,
+            unchanged,
+            entries: (!unchanged).then_some(entries),
+        })
+    }
+
+    pub fn view(&self, key: &str, section: Option<&str>, known: Option<&str>) -> Result<View> {
+        let item = self.read(key)?;
+        let unchanged = known == Some(item.revision.as_str());
+        let value = if let Some(title) = section {
+            let outline = Outline::parse(&item.value);
+            let h = outline.find(title)?;
+            (!unchanged).then(|| {
+                item.value[h.body..h.next]
+                    .trim_matches(['\r', '\n'])
+                    .trim_end()
+                    .to_owned()
+            })
+        } else {
+            (!unchanged).then_some(item.value)
+        };
+        Ok(View {
+            key: item.key,
+            version: item.version,
+            revision: item.revision,
+            updated_at: (!unchanged).then_some(item.updated_at),
+            value,
+            section: section.map(str::to_owned),
+            unchanged,
+        })
+    }
+
+    pub fn put(&self, key: &str, value: &str, version: Option<u64>) -> Result<Written> {
+        self.put_checked(
+            key,
+            value,
+            Expected {
+                version,
+                revision: None,
+            },
+        )
+    }
+
+    /// Missing preconditions create only. Both preconditions, if passed,
+    /// must hold in the same critical section as the atomic replacement.
+    pub fn put_checked(&self, key: &str, value: &str, expected: Expected<'_>) -> Result<Written> {
         let key = key.trim();
         let path = self.path_of(key)?;
         let value = clean_value(value)?;
         let _lock = self.lock()?;
         let current = self.current(&path, key)?;
-        let current_version = current.as_ref().map_or(0, |c| c.version);
-        check_version(key, expect_version, current_version)?;
-        self.write_entry(&path, key, value, current_version + 1)
+        expected.check(key, current.as_ref(), true)?;
+        let version = current.as_ref().map_or(0, |c| c.version);
+        self.write_entry(&path, key, value, version)
     }
 
-    /// Replace the single occurrence of `old` in `key`'s value with `new`, so
-    /// a writer can change one line without resending the whole entry. The
-    /// replacement is applied to the content current under the board lock;
-    /// `old` matching exactly once is what makes that safe — a missing or
-    /// repeated match means the entry is not what the caller last read.
-    /// `expect_version` additionally refuses any intervening update.
-    pub fn edit(
+    pub fn edit(&self, key: &str, old: &str, new: &str, version: Option<u64>) -> Result<Written> {
+        self.edit_checked(
+            key,
+            Edit::Text(old),
+            new,
+            Expected {
+                version,
+                revision: None,
+            },
+        )
+    }
+
+    pub fn edit_checked(
         &self,
         key: &str,
-        old: &str,
+        target: Edit<'_>,
         new: &str,
-        expect_version: Option<u64>,
+        expected: Expected<'_>,
     ) -> Result<Written> {
         let key = key.trim();
         let path = self.path_of(key)?;
-        if old.is_empty() {
-            bail!("old_text must not be empty");
-        }
         let _lock = self.lock()?;
         let Some(current) = self.current(&path, key)? else {
             bail!("no entry {key:?}; create it with board_put");
         };
-        check_version(key, expect_version, current.version)?;
-        match occurrences(&current.value, old) {
-            0 => bail!(
-                "old_text not found in {key:?} (version {}) — board_read it and copy the text exactly, line breaks included",
-                current.version
-            ),
-            1 => {}
-            _ => bail!(
-                "old_text occurs more than once in {key:?}; include more surrounding text so it matches exactly once"
-            ),
-        }
-        let edited = current.value.replacen(old, new, 1);
-        let value = clean_value(&edited)?;
-        self.write_entry(&path, key, value, current.version + 1)
+        expected.check(key, Some(&current), matches!(target, Edit::Section(_)))?;
+        let edited = match target {
+            Edit::Section(title) => sections::replace_body(&current.value, title, new)?,
+            // The old text is itself a value precondition: disjoint legacy
+            // edits can still commute without a full-entry precondition.
+            Edit::Text(old) => {
+                if old.is_empty() {
+                    bail!("old_text must not be empty")
+                }
+                match occurrences(&current.value, old) {
+                    0 => bail!(
+                        "old_text not found in {key:?} (version {}) — board_read it and copy the text exactly, line breaks included",
+                        current.version
+                    ),
+                    1 => current.value.replacen(old, new, 1),
+                    _ => bail!(
+                        "old_text occurs more than once in {key:?}; include more surrounding text so it matches exactly once"
+                    ),
+                }
+            }
+        };
+        self.write_entry(&path, key, clean_value(&edited)?, current.version)
     }
 
-    pub fn delete(&self, key: &str) -> Result<Deleted> {
-        self.delete_checked(key, None)
+    pub fn delete_checked(&self, key: &str, version: Option<u64>) -> Result<Deleted> {
+        self.delete_if(
+            key,
+            Expected {
+                version,
+                revision: None,
+            },
+        )
     }
 
-    /// Delete only the revision the user reviewed, while holding the board lock.
-    pub fn delete_checked(&self, key: &str, expect_version: Option<u64>) -> Result<Deleted> {
+    pub fn delete_if(&self, key: &str, expected: Expected<'_>) -> Result<Deleted> {
         let key = key.trim();
         let path = self.path_of(key)?;
         let _lock = self.lock()?;
-        let deleted = match self.load(&path)? {
-            Some(item) if item.key == key => {
-                if let Some(expected) = expect_version
-                    && expected != item.version
-                {
-                    bail!(
-                        "version conflict: expected {expected}, current is {}",
-                        item.version
-                    );
-                }
-                fs::remove_file(&path)?;
-                self.prune_empty_dirs(&path);
-                true
-            }
-            _ => false,
-        };
+        let current = self.load(&path)?.filter(|item| item.key == key);
+        expected.check(key, current.as_ref(), true)?;
+        if current.is_some() {
+            fs::remove_file(&path)?;
+            self.prune_empty_dirs(&path);
+        }
         Ok(Deleted {
-            key: key.to_string(),
-            deleted,
+            key: key.to_owned(),
+            deleted: current.is_some(),
         })
     }
 
@@ -218,14 +341,19 @@ impl<'a> Board<'a> {
     }
 
     /// Write `value` as `key` at `version`. Call with the board lock held.
-    fn write_entry(&self, path: &Path, key: &str, value: &str, version: u64) -> Result<Written> {
+    fn write_entry(&self, path: &Path, key: &str, value: &str, previous: u64) -> Result<Written> {
+        let version = previous.checked_add(1).context("board version overflow")?;
+        // Version numbers restart at 1 on recreation. Keep a distinct ID
+        // even for identical writes in the same second.
+        let id = vault::random_id::<16>()?;
         let now = Local::now().to_rfc3339_opts(SecondsFormat::Secs, false);
         let body = format!(
-            "---\nkey: {}\nversion: {version}\nupdated_at: {now}\n---\n\n{value}\n",
+            "---\nkey: {}\nversion: {version}\nupdated_at: {now}\nwrite_id: {id}\n---\n\n{value}\n",
             serde_json::to_string(key).expect("string serialises")
         );
         self.write_atomic(path, &body)?;
         Ok(Written {
+            revision: vault::fingerprint(key, body.as_bytes()),
             key: key.to_string(),
             version,
         })
@@ -291,6 +419,7 @@ impl<'a> Board<'a> {
         let version = fm
             .get("version")
             .and_then(|v| v.trim().parse().ok())
+            .filter(|v| *v > 0)
             .unwrap_or(1);
         let updated_at = fm
             .get("updated_at")
@@ -302,6 +431,7 @@ impl<'a> Board<'a> {
             vault::body(text)
         };
         Item {
+            revision: vault::fingerprint(&key, text.as_bytes()),
             key,
             version,
             updated_at,
@@ -375,17 +505,6 @@ fn clean_value(value: &str) -> Result<&str> {
         bail!("value must not be empty; its first line is the entry's summary");
     }
     Ok(value)
-}
-
-fn check_version(key: &str, expected: Option<u64>, current: u64) -> Result<()> {
-    if let Some(expected) = expected
-        && expected != current
-    {
-        bail!(
-            "version conflict on {key:?}: expected {expected}, current is {current} — board_read it again, merge, and retry"
-        );
-    }
-    Ok(())
 }
 
 /// How many times `needle` occurs in `hay`, overlapping matches included,

@@ -40,11 +40,19 @@ fn put_read_list_delete() {
     assert!(b.list(Some("sit feat/x")).unwrap().is_empty());
 
     // overwrite bumps the version
-    assert_eq!(b.put("env:sit", "sit 恢复", None).unwrap().version, 2);
+    assert_eq!(b.put("env:sit", "sit 恢复", Some(1)).unwrap().version, 2);
     assert_eq!(b.read("env:sit").unwrap().value, "sit 恢复");
 
-    assert!(b.delete("repo:harness:handoff").unwrap().deleted);
-    assert!(!b.delete("repo:harness:handoff").unwrap().deleted);
+    assert!(
+        b.delete_checked("repo:harness:handoff", Some(1))
+            .unwrap()
+            .deleted
+    );
+    assert!(
+        !b.delete_checked("repo:harness:handoff", None)
+            .unwrap()
+            .deleted
+    );
     assert!(
         !vault.root().join("board/repo").exists(),
         "empty dirs pruned"
@@ -122,7 +130,7 @@ fn case_folding_collision_is_refused_not_merged() {
         let e = b.put("port:8080", "other", None).unwrap_err().to_string();
         assert!(e.contains("collides"), "{e}");
         assert!(b.read("port:8080").is_err());
-        assert!(!b.delete("port:8080").unwrap().deleted);
+        assert!(!b.delete_checked("port:8080", None).unwrap().deleted);
     } else {
         b.put("port:8080", "other", None).unwrap();
         assert_eq!(b.list(None).unwrap().len(), 2);
@@ -294,4 +302,125 @@ fn concurrent_edits_of_different_lines_are_all_kept() {
         );
     }
     assert_eq!(item.version, 41);
+}
+
+#[test]
+fn revisions_reject_blind_writes_manual_edits_and_recreated_keys() {
+    use agent_context::board::Expected;
+    let (_tmp, v) = new_vault("rev");
+    let b = Board::new(&v);
+    let first = b.put("job", "stable", None).unwrap();
+    let guard = Expected {
+        version: Some(1),
+        revision: Some(&first.revision),
+    };
+    assert!(b.put("job", "blind", None).is_err());
+    assert!(b.delete_checked("job", None).is_err());
+    assert_eq!(b.read("job").unwrap().value, "stable");
+    b.delete_if("job", guard).unwrap();
+    let next = b.put("job", "stable", Some(0)).unwrap();
+    assert_eq!(next.version, first.version);
+    assert_ne!(next.revision, first.revision);
+    assert!(b.put_checked("job", "lost", guard).is_err());
+    assert!(b.delete_if("job", guard).is_err());
+    let guard = Expected {
+        version: None,
+        revision: Some(&next.revision),
+    };
+    let path = v.root().join("board/job.md");
+    let original = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, original.replace("stable", "manual")).unwrap();
+    assert!(b.delete_if("job", guard).is_err());
+    let item = b.read("job").unwrap();
+    assert_ne!(item.revision, next.revision);
+    assert_eq!(item.version, 1);
+    assert!(
+        b.put_checked(
+            "job",
+            "invalid",
+            Expected {
+                version: Some(2),
+                revision: Some(&item.revision)
+            }
+        )
+        .is_err()
+    );
+    let ok = b
+        .put_checked(
+            "job",
+            "merged",
+            Expected {
+                version: None,
+                revision: Some(&item.revision),
+            },
+        )
+        .unwrap();
+    assert_eq!(ok.revision, b.read("job").unwrap().revision);
+}
+
+#[test]
+fn filtered_poll_and_section_edit_preserve_unrelated_markdown() {
+    use agent_context::board::{Edit, Expected};
+    let (_tmp, v) = new_vault("sections");
+    let b = Board::new(&v);
+    let body = "owner working\n\n## 状态\n\n待处理\n\n### 子任务\n\n保持不动\n\n## 步骤\n\n~~~md\n## 状态\n~~~\n\n> ## 状态\n\n- 下一步";
+    let w = b.put("impl:one", body, Some(0)).unwrap();
+    let first = b.snapshot(Some("impl"), None).unwrap();
+    let entry = &first.entries.as_ref().unwrap()[0];
+    assert_eq!(
+        (entry.version, entry.revision.as_str()),
+        (1, w.revision.as_str())
+    );
+    b.put("test:other", "keep", None).unwrap();
+    let poll = b.snapshot(Some("impl"), Some(&first.revision)).unwrap();
+    assert!(poll.unchanged && poll.entries.is_none());
+    let read = b.view("impl:one", Some("状态"), None).unwrap();
+    assert_eq!(read.value.as_deref(), Some("待处理"));
+    let repeat = b.view("impl:one", None, Some(&w.revision)).unwrap();
+    assert!(repeat.unchanged && repeat.value.is_none());
+    let guard = Expected {
+        version: None,
+        revision: Some(&w.revision),
+    };
+    for bad in ["## new", "unclosed\n~~~md\nx"] {
+        assert!(
+            b.edit_checked("impl:one", Edit::Section("状态"), bad, guard)
+                .is_err()
+        );
+    }
+    assert!(
+        b.edit_checked(
+            "impl:one",
+            Edit::Section("状态"),
+            "bad",
+            Expected::default()
+        )
+        .is_err()
+    );
+    let saved = b
+        .edit_checked("impl:one", Edit::Section("状态"), "已完成", guard)
+        .unwrap();
+    assert_eq!(saved.version, 2);
+    assert_eq!(
+        b.read("impl:one").unwrap().value,
+        body.replace("待处理", "已完成")
+    );
+    assert!(
+        b.edit_checked("impl:one", Edit::Section("步骤"), "stale", guard)
+            .is_err()
+    );
+    let changed = b.snapshot(Some("impl"), Some(&first.revision)).unwrap();
+    assert!(!changed.unchanged);
+    assert_eq!(changed.entries.unwrap()[0].revision, saved.revision);
+    b.delete_checked("impl:one", Some(2)).unwrap();
+    let removed = b.snapshot(Some("impl"), Some(&changed.revision)).unwrap();
+    assert!(!removed.unchanged && removed.entries.unwrap().is_empty());
+    b.put(
+        "duplicate",
+        "name\n## Status\n\none\n## Status\n\ntwo",
+        None,
+    )
+    .unwrap();
+    assert!(b.view("duplicate", Some("Status"), None).is_err());
+    assert!(b.view("duplicate", Some("missing"), None).is_err());
 }

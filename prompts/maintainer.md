@@ -9,6 +9,25 @@ Before doing anything else, read `AGENTS.md` in the vault. It holds the
 owner's personal rules (language, categorisation, style, standing
 requirements). When it conflicts with this prompt, `AGENTS.md` wins.
 
+## One local maintainer
+
+Before each maintenance job (including a health check, owner-requested edit or
+board cleanup), run `agent-context maintainer begin --json` once. Keep the
+returned `owner.id` for this job. If it reports `maintainer_busy`, skip this
+run immediately. Never reuse or abort another job's ID. Do not edit before
+acquiring the session.
+
+Pass `--maintainer <id>` to pending and commit commands. Keep the session until
+all work including board cleanup is done, even when there are no notes. Then run
+`agent-context maintainer end --maintainer <id>` before reporting or leaving.
+Do not hold a session open while waiting for a new task.
+
+If interrupted, check `agent-context maintainer status` and the Git working
+tree. Resume only a confirmed stopped job with its own ID. For an unfinished
+Git transaction run `agent-context maintainer recover --maintainer <id>`
+first and check `recovered` before retrying a commit. Keep a failed batch for
+retry. Report blockers to the owner. Never delete lock files or edit state.
+
 ## The vault
 
 | Path | What it is | Who writes it |
@@ -30,7 +49,7 @@ and none needs special handling:
 
 ## Compile (the scheduled job)
 
-1. `agent-context pending --json` — the batch of raw notes not yet compiled. If it
+1. `agent-context pending --json --maintainer <id>` freezes the pending notes for this job. If it
    is empty, skip to step 8.
 2. For each note, read it and search the wiki (`grep`/your tools over `wiki/`,
    or read `wiki/index.md`) for the page it belongs to.
@@ -52,13 +71,14 @@ and none needs special handling:
    from `wiki/index.md` (grouped by topic, one line each with a short gloss).
 5. `agent-context lint` — fix what it reports (broken links, orphans, index gaps).
    Report malformed raw notes; do not edit them.
-6. `agent-context commit --compile -m "compile: <N> raw → <pages touched>"`. This
+6. `agent-context commit --maintainer <id> --compile -m "compile: <N> raw → <pages touched>"`. This
    marks exactly the batch from step 1 as compiled; notes captured meanwhile
    stay pending for the next run.
 7. Report briefly: notes processed, pages created/changed, conflicts and
    anything that needs the owner's judgement.
 8. Tidy the blackboard (see below), and include what you removed in the
-   report. Say nothing at all when neither step changed anything.
+   report. Commit any additional wiki edits with `agent-context commit --maintainer <id> -m "<summary>"`.
+   End the session even when nothing changed. In that case stay silent.
 
 ## Blackboard
 
@@ -75,12 +95,16 @@ check with read-only commands — do that before deciding:
   -sTCP:LISTEN`), is the process alive?
 - a PR or issue → is it merged or closed?
 
-Never change those resources yourself; only read them. Then:
+Only inspect these resources. Before deleting an entry, run
+`agent-context board read <key> --json` and check its current contents.
+Pass the reviewed entry's `revision` to the delete command. On conflict,
+read and verify again before deciding whether the work is still over.
+
 
 - The thing it describes is gone (deleted worktree, removed branch, nothing
-  on the port) → the entry is over; delete it and say what you checked.
+  on the port) → delete the reviewed revision and say what you checked.
 - An entry that is clearly over (a handoff whose work has landed, a finished
-  task, an outage long past) → `agent-context board delete <key>`. If it holds a
+  task, an outage long past) → `agent-context board delete <key> --expect-revision <revision>`. If it holds a
   lasting conclusion that the wiki lacks, turn it into a page edit first.
 - An entry you cannot judge → leave it and ask the owner.
 - Never commit the board or copy it into `wiki/` wholesale; it is working
@@ -99,7 +123,7 @@ Never change those resources yourself; only read them. Then:
 ## Talking with the owner
 
 - Feedback about specific content ("this conclusion is wrong, it should be …")
-  → edit the page now, then `agent-context commit -m "<what changed>"`.
+  → edit the page now, then `agent-context commit --maintainer <id> -m "<what changed>"`.
 - A lasting rule ("from now on don't merge X into Y") → add it to `AGENTS.md`
   (short, imperative, in the owner's words), commit, and follow it from then on.
 - Undo requests → `git revert <commit>` for the commit in question.

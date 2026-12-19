@@ -1,5 +1,9 @@
 //! Loopback-only browser UI. Assets ship in the binary; no frontend build or CDN.
-use crate::{Vault, board::Board, git, vault};
+use crate::{
+    Vault,
+    board::{Board, Expected},
+    git, vault,
+};
 use anyhow::{Context, Result, bail};
 use axum::{
     Json, Router,
@@ -150,7 +154,7 @@ pub async fn serve(vault: Vault, port: u16, open_browser: bool) -> Result<()> {
         .await?;
     Ok(())
 }
-fn browse(url: &str) -> Result<()> {
+pub fn browse(url: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     let status = Command::new("open").arg(url).status()?;
     #[cfg(target_os = "windows")]
@@ -294,33 +298,71 @@ fn page(vault: &Vault, path: String, compiled: bool) -> Result<Page> {
         search_text: text,
     })
 }
-async fn catalog(State(app): State<Shared>) -> ApiResult {
-    work(app, |v| {
-        let board = Board::new(v);
-        let entries = board
-            .list(None)?
-            .into_iter()
-            .filter_map(|e| board.read(&e.key).ok())
-            .collect::<Vec<_>>();
-        let compiled = v.compiled()?;
-        let mut wiki = v
-            .wiki_files()?
-            .into_iter()
-            .map(|p| page(v, p, false))
-            .collect::<Result<Vec<_>>>()?;
-        // Keep the Wiki entry point first, preserving the order of other pages.
-        wiki.sort_by_key(|p| p.path != "wiki/index.md");
-        let raw = v
-            .raw_files()?
-            .into_iter()
-            .map(|p| {
-                let done = compiled.contains(&p);
-                page(v, p, done)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(json!({"root":v.root(), "board":entries, "wiki":wiki, "raw":raw}))
-    })
-    .await
+#[derive(Deserialize)]
+struct CatalogQuery {
+    if_board: Option<String>,
+    if_wiki: Option<String>,
+    if_raw: Option<String>,
+}
+
+// Catalog polling only needs to detect changes. Save and commit guards
+// continue to hash actual file contents, never these directory stamps.
+fn page_stamp(
+    v: &Vault,
+    paths: &[String],
+    compiled: Option<&std::collections::BTreeSet<String>>,
+) -> Result<String> {
+    let mut hash = Sha256::new();
+    hash.update(v.root().as_os_str().as_encoded_bytes());
+    for path in paths {
+        let info = fs::metadata(v.root().join(path))?;
+        hash.update(path.len().to_le_bytes());
+        hash.update(path.as_bytes());
+        hash.update(info.len().to_le_bytes());
+        hash.update(
+            info.modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                .to_le_bytes(),
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            hash.update(info.ino().to_le_bytes());
+            hash.update(info.ctime().to_le_bytes());
+            hash.update(info.ctime_nsec().to_le_bytes());
+        }
+        hash.update([u8::from(compiled.is_some_and(|set| set.contains(path)))]);
+    }
+    Ok(format!("{:x}", hash.finalize())[..24].to_owned())
+}
+
+async fn catalog(State(app): State<Shared>, Query(q): Query<CatalogQuery>) -> ApiResult {
+    work(app,move|v|{
+        let board=Board::new(v);
+        let snapshot=board.snapshot(None,q.if_board.as_deref())?;
+        let wiki_paths=v.wiki_files()?;
+        let raw_paths=v.raw_files()?;
+        let compiled=v.compiled()?;
+        let wiki_stamp=page_stamp(v,&wiki_paths,None)?;
+        let raw_stamp=page_stamp(v,&raw_paths,Some(&compiled))?;
+        let mut result=json!({"root":v.root(),"revisions":{"board":snapshot.revision,"wiki":wiki_stamp,"raw":raw_stamp}});
+        if let Some(entries)=snapshot.entries{
+            let rows=entries.into_iter().filter_map(|e|board.read(&e.key).ok()).collect::<Vec<_>>();
+            result["board"]=serde_json::to_value(rows)?;
+        }
+        if q.if_wiki.as_deref()!=Some(&wiki_stamp){
+            let mut pages=wiki_paths.into_iter().map(|p|page(v,p,false)).collect::<Result<Vec<_>>>()?;
+            pages.sort_by_key(|p|p.path!="wiki/index.md");
+            result["wiki"]=serde_json::to_value(pages)?;
+        }
+        if q.if_raw.as_deref()!=Some(&raw_stamp){
+            let pages=raw_paths.into_iter().map(|p|{let done=compiled.contains(&p);page(v,p,done)}).collect::<Result<Vec<_>>>()?;
+            result["raw"]=serde_json::to_value(pages)?;
+        }
+        Ok(result)
+    }).await
 }
 #[derive(Deserialize)]
 struct PathQuery {
@@ -336,14 +378,18 @@ async fn document(State(app): State<Shared>, Query(query): Query<PathQuery>) -> 
 struct BoardWrite {
     key: String,
     value: String,
-    expect_version: u64,
+    expect_version: Option<u64>,
+    expect_revision: Option<String>,
 }
 async fn save_board(State(app): State<Shared>, Json(body): Json<BoardWrite>) -> ApiResult {
     work(app, move |v| {
-        Ok(serde_json::to_value(Board::new(v).put(
+        Ok(serde_json::to_value(Board::new(v).put_checked(
             &body.key,
             &body.value,
-            Some(body.expect_version),
+            Expected {
+                version: body.expect_version,
+                revision: body.expect_revision.as_deref(),
+            },
         )?)?)
     })
     .await
@@ -351,13 +397,18 @@ async fn save_board(State(app): State<Shared>, Json(body): Json<BoardWrite>) -> 
 #[derive(Deserialize)]
 struct BoardDelete {
     key: String,
-    expect_version: u64,
+    expect_version: Option<u64>,
+    expect_revision: Option<String>,
 }
 async fn delete_board(State(app): State<Shared>, Json(body): Json<BoardDelete>) -> ApiResult {
     work(app, move |v| {
-        Ok(serde_json::to_value(
-            Board::new(v).delete_checked(&body.key, Some(body.expect_version))?,
-        )?)
+        Ok(serde_json::to_value(Board::new(v).delete_if(
+            &body.key,
+            Expected {
+                version: body.expect_version,
+                revision: body.expect_revision.as_deref(),
+            },
+        )?)?)
     })
     .await
 }
@@ -369,7 +420,8 @@ struct PageWrite {
 }
 async fn save_document(State(app): State<Shared>, Json(body): Json<PageWrite>) -> ApiResult {
     work(app, move |v| {
-        let _lock = web_lock(v)?;
+        let _lock = git::worktree_lock(v)?;
+        crate::compile::check_recovery(v)?;
         let path = writable_page(v, &body.path)?;
         check_revision(&path, body.expected_revision.as_deref())?;
         if body.text.trim().is_empty() {
@@ -399,29 +451,6 @@ async fn save_document(State(app): State<Shared>, Json(body): Json<PageWrite>) -
         Ok(json!({"revision":revision(&body.text)}))
     })
     .await
-}
-fn web_lock(v: &Vault) -> Result<fs::File> {
-    if fs::symlink_metadata(v.root().join(".agent-context"))
-        .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        bail!("state directory must not be a symlink");
-    }
-    let dir = v.root().join(".agent-context/tmp");
-    if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
-        bail!("state directory must not be a symlink");
-    }
-    fs::create_dir_all(&dir)?;
-    let path = dir.join("web.lock");
-    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-        bail!("lock must not be a symlink");
-    }
-    let f = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)?;
-    f.lock()?;
-    Ok(f)
 }
 fn writable_page(v: &Vault, rel: &str) -> Result<PathBuf> {
     let p = Path::new(rel);
@@ -538,7 +567,8 @@ struct Commit {
 }
 async fn git_commit(State(app): State<Shared>, Json(body): Json<Commit>) -> ApiResult {
     work(app, move |v| {
-        let _lock = web_lock(v)?;
+        let _lock = git::worktree_lock(v)?;
+        crate::compile::check_recovery(v)?;
         let path = writable_page(v, &body.path)?;
         check_revision(&path, Some(&body.expected_revision))?;
         let message = body.message.trim();
