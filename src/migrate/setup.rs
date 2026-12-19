@@ -103,6 +103,26 @@ fn read(target: &Target) -> Result<Option<String>> {
     content.map_err(|_| problem("config_unreadable", "check_path_and_permissions", path))
 }
 
+// The build checkout may use CRLF even when the client file uses LF.
+// Normalize the embedded template before adopting the destination's endings.
+fn rule_block(source: &str, auto: bool, newline: &str) -> Result<String> {
+    let source = source.replace("\r\n", "\n");
+    let template = if auto {
+        source
+    } else {
+        let (first, _) = source
+            .split_once("## 自动沉淀")
+            .context("invalid embedded template")?;
+        let (_, last) = source
+            .split_once("- 写入前 wiki_search")
+            .context("invalid embedded template")?;
+        format!(
+            "{first}## 记录知识\n- 仅在用户明确要求记录时使用 wiki_capture。\n- 写入前 wiki_search{last}"
+        )
+    };
+    Ok(format!("{BEGIN}\n{}\n{END}", template.trim_end()).replace('\n', newline))
+}
+
 fn instructions(target: &Target, old: &str, auto: bool, owned: bool) -> Result<Option<String>> {
     let start = old.find(BEGIN);
     let end = old.find(END);
@@ -117,23 +137,8 @@ fn instructions(target: &Target, old: &str, auto: bool, owned: bool) -> Result<O
         // Never silently duplicate or adopt the user's own standing rules.
         return Ok(None);
     }
-    let template = if auto {
-        TEMPLATE.to_owned()
-    } else {
-        let (first, _) = TEMPLATE
-            .split_once("## 自动沉淀")
-            .context("invalid embedded template")?;
-        let (_, last) = TEMPLATE
-            .split_once("- 写入前 wiki_search")
-            .context("invalid embedded template")?;
-        format!(
-            "{first}## 记录知识\n- 仅在用户明确要求记录时使用 wiki_capture。\n- 写入前 wiki_search{last}"
-        )
-    };
-    let mut block = format!("{BEGIN}\n{}\n{END}", template.trim_end());
-    if old.contains("\r\n") {
-        block = block.replace('\n', "\r\n");
-    }
+    let newline = if old.contains("\r\n") { "\r\n" } else { "\n" };
+    let block = rule_block(TEMPLATE, auto, newline)?;
     match (start, end) {
         (None, None) => {
             let mut text = old.to_owned();
@@ -141,10 +146,10 @@ fn instructions(target: &Target, old: &str, auto: bool, owned: bool) -> Result<O
                 text.push_str("---\ntrigger: always_on\n---\n")
             }
             if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n')
+                text.push_str(newline)
             }
             text.push_str(&block);
-            text.push('\n');
+            text.push_str(newline);
             Ok(Some(text))
         }
         (Some(a), Some(b))
@@ -685,6 +690,22 @@ fn add_version_hints(data: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_rules_are_independent_of_checkout_line_endings() {
+        let lf = TEMPLATE.replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        for auto in [true, false] {
+            let expected = rule_block(&lf, auto, "\n").unwrap();
+            assert_eq!(rule_block(&crlf, auto, "\n").unwrap(), expected);
+            for input in [&lf, &crlf] {
+                assert_eq!(
+                    rule_block(input, auto, "\r\n").unwrap(),
+                    expected.replace('\n', "\r\n")
+                );
+            }
+        }
+    }
 
     #[test]
     fn upgrade_hint_respects_pending_agent_actions() {
