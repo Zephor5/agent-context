@@ -63,4 +63,4 @@ CLI `0.1.0` 的五个平台产物已随插件 `0.2.1` 首发。该版本直接�
 
 本平台开发时，在仓库根目录执行 `cargo build --locked --release`，将 `target/release/agent-context`（Windows 为 `agent-context.exe`）放到本插件的 `native/<platform>-<arch>/`。进入插件目录运行 `npm test`，运行 `npm run build:web` 后可用 `npm pack --ignore-scripts` 生成仅用于本机试装的单平台包。
 
-[MIT 许可证](LICENSE)
+[自定义许可证，含 Anthropic 排除条款](LICENSE)

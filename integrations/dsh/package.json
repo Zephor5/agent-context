@@ -1,7 +1,7 @@
 {
   "name": "@zephor/dsh-agent-context",
   "version": "0.3.0",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "description": "agent-context for DeepSeek Harness: connects to the shared local agent-context service so a DSH session shares one personal wiki vault and blackboard with every other agent tool on the machine.",
   "type": "module",
   "main": "lib/index.js",

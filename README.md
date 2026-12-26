@@ -147,4 +147,4 @@ cargo clippy --all-targets -- -D warnings
 
 ## 许可证
 
-[MIT](LICENSE)
+[自定义许可证，含 Anthropic 排除条款](LICENSE)
